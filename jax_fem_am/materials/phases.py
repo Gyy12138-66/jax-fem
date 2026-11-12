@@ -13,6 +13,39 @@ from jax_fem_am.materials.tables import eval_property
 from jax_fem_am.process.activation import uses_strict_active_domain
 
 
+def thermal_expansion_alpha(alpha_quad, T_quad, T_ref_quad, args, tables):
+    """Coefficient the mechanics multiplies by (T - T_ref) to get the thermal strain.
+
+    ``instantaneous`` (default): ``alpha_quad`` is returned unchanged, i.e. alpha(T) * (T - T_ref).
+    ``total_mean``: ``tables["alpha"]`` holds the total mean coefficient referenced to theta0 =
+    ``args.alpha_reference_temperature`` (ABAQUS semantics, as handbooks and dilatometry report it). The free
+    strain is eps(theta) = alpha_mean(theta) * (theta - theta0), and the returned coefficient is the secant of eps
+    between T_ref and T, so that coefficient * (T - T_ref) = eps(T) - eps(T_ref) for every T_ref (T_cut after a
+    relaxation reset, the plate temperature for the fixture, ...). Where T is within 1e-6 K of T_ref the tangent
+    d eps / d theta at T_ref is used. Zeros in ``alpha_quad`` (phases that carry no thermal strain) are kept.
+    """
+    mode = getattr(args, "alpha_table_mode", "instantaneous") or "instantaneous"
+    if mode == "instantaneous":
+        return alpha_quad
+    if mode != "total_mean":
+        raise ValueError(f"unknown alpha_table_mode {mode!r}")
+    theta0 = getattr(args, "alpha_reference_temperature", None)
+    if theta0 is None:
+        raise ValueError("alpha_table_mode total_mean requires alpha_reference_temperature (K)")
+    theta0 = float(theta0)
+    table = tables.get("alpha") if tables is not None else None
+
+    def eps(theta):
+        return eval_property(theta, table, args.alpha) * (theta - theta0)
+
+    dT = T_quad - T_ref_quad
+    small = np.abs(dT) < 1e-6
+    secant = (eps(T_quad) - eps(T_ref_quad)) / np.where(small, 1.0, dT)
+    tangent = (eps(T_ref_quad + 0.5) - eps(T_ref_quad - 0.5))
+    alpha_eff = np.where(small, tangent, secant)
+    return np.where(alpha_quad == 0, 0.0, alpha_eff)
+
+
 MODE_TO_ID = {
     "scan": 1,
     "hatch_dwell": 2,

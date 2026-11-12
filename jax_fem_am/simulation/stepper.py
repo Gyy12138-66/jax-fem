@@ -38,6 +38,7 @@ from jax_fem_am.materials.phases import (
     material_cell_state,
     mechanics_material_quads,
     phase_cell_from_quad,
+    thermal_expansion_alpha,
     thermal_material_quads,
 )
 from jax_fem_am.mesh.model import (
@@ -215,6 +216,7 @@ def run_mechanics_with_cutback(mechanics, u_guess, params, newton_overrides, arg
                     (active_factor_lam, E_lam, alpha_lam, poisson_lam,
                      yield_lam, hardening_lam) = mechanics_material_quads(
                         T_lam, active_quad, phase_quad, args, tables)
+                    alpha_lam = thermal_expansion_alpha(alpha_lam, T_lam, T_ref_quad, args, tables)
                     sub_params = [
                         T_lam,
                         dT_lam,
@@ -1257,6 +1259,7 @@ def main():
         T_mech_quad = clamp_mechanics_temperature(T_quad, args.mechanics_temperature_floor)
         dT_quad = (T_mech_quad - T_ref_quad) * mechanical_active_quad
         active_factor_quad, E_quad, alpha_quad, poisson_quad, yield_quad, hardening_quad = mechanics_material_quads(T_mech_quad, mechanical_active_quad, phase_quad, args, tables)
+        alpha_quad = thermal_expansion_alpha(alpha_quad, T_mech_quad, T_ref_quad, args, tables)
         mechanical_printed_cell = printed_cell
         if island_deferral:
             # Floating-island mechanical birth. Connectivity runs over the
@@ -1299,6 +1302,7 @@ def main():
                 mechanical_active_quad = mechanical_active_quad * keep_quad
                 dT_quad = (T_mech_quad - T_ref_quad) * mechanical_active_quad
                 active_factor_quad, E_quad, alpha_quad, poisson_quad, yield_quad, hardening_quad = mechanics_material_quads(T_mech_quad, mechanical_active_quad, phase_quad, args, tables)
+                alpha_quad = thermal_expansion_alpha(alpha_quad, T_mech_quad, T_ref_quad, args, tables)
         flow_curve_active_quad = flow_curve_active_quads(
             mechanical_active_quad,
             phase_quad,

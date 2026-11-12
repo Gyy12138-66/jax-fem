@@ -138,6 +138,16 @@ def build_parser(config=None):
     parser.add_argument("--alpha", type=float, default=cfg(config, "alpha", 1.2e-5))
     parser.add_argument("--E-table", dest="E_table", default=cfg(config, "E_table", None))
     parser.add_argument("--alpha-table", default=cfg(config, "alpha_table", None))
+    parser.add_argument("--alpha-table-mode", choices=("instantaneous", "total_mean"),
+                        default=cfg(config, "alpha_table_mode", "instantaneous"),
+                        help="How the alpha table enters the thermal strain alpha * (T - T_ref). instantaneous "
+                             "(default, unchanged behaviour): alpha evaluated at T. total_mean (ABAQUS semantics): the "
+                             "table holds the total mean expansion coefficient referenced to "
+                             "--alpha-reference-temperature theta0, the free strain is eps(theta) = alpha(theta) * "
+                             "(theta - theta0), and the thermal strain is eps(T) - eps(T_ref) for every T_ref.")
+    parser.add_argument("--alpha-reference-temperature", type=float,
+                        default=cfg(config, "alpha_reference_temperature", None),
+                        help="theta0 (K) of a total_mean alpha table: the temperature its mean coefficients start from.")
     parser.add_argument("--poisson-table", default=cfg(config, "poisson_table", None))
     parser.add_argument("--yield-table", default=cfg(config, "yield_table", None))
     parser.add_argument("--hardening-table", default=cfg(config, "hardening_table", None))
