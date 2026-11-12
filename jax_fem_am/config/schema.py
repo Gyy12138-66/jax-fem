@@ -364,6 +364,13 @@ def build_parser(config=None):
                         help="Content-addressed JSON artifact containing the exact zero-based solver cells "
                              "removed for release. Mutually exclusive with --release-cut-box; formal "
                              "paper runs must use this option instead of an unverified geometric box.")
+    parser.add_argument("--release-stages",
+                        default=cfg(config, "release_stages", None),
+                        help="Several release solves from the SAME as-built state (not chained): a JSON list, inline "
+                             "or a file path, of {\"tag\", \"anchor_mode\" (rigid_body|box|symmetry_plane), "
+                             "\"cut_box\"?, \"anchor_box\"?} (boxes in mesh coordinates); each writes "
+                             "release_<tag>.vtu. Requires --release-after-cooling; exclusive with --release-cell-set "
+                             "and --release-cut-box. Default: one release from the legacy options (release.vtu).")
     parser.add_argument("--final-cooldown-temperature", type=float,
                         default=cfg(config, "final_cooldown_temperature", None),
                         help="Ramp the fixed bottom temperature and convection/radiation ambient linearly to this "

@@ -282,6 +282,66 @@ def validate_release_configuration(args, strict_active_domain):
         )
 
 
+_RELEASE_STAGE_ANCHORS = ("rigid_body", "box", "symmetry_plane")
+_RELEASE_STAGE_KEYS = {"tag", "anchor_mode", "cut_box", "anchor_box"}
+
+
+def resolve_release_stages(args):
+    """Release solves to run after the final cooling, each from the SAME as-built state.
+
+    Without ``--release-stages`` this is one stage built from the legacy options (anchor mode, cut box, anchor box)
+    writing ``release.vtu`` - the behaviour before the option existed. With it (JSON list, inline or a file path),
+    every entry ``{"tag", "anchor_mode", "cut_box"?, "anchor_box"?}`` is solved independently and written to
+    ``release_<tag>.vtu``: e.g. a part separated from the machine with its plate section (no cut), then the same
+    part with its legs cut (a cut box). Stages are not chained; differences between stages are taken afterwards.
+    """
+    spec = getattr(args, "release_stages", None)
+    if spec is None:
+        return [{
+            "tag": None,
+            "anchor_mode": args.release_anchor_mode,
+            "cut_box": None if args.release_cut_box is None else [float(v) for v in args.release_cut_box],
+            "anchor_box": None if args.release_anchor_box is None else [float(v) for v in args.release_anchor_box],
+            "vtk_name": "release.vtu",
+        }]
+    if not args.release_after_cooling:
+        raise ValueError("--release-stages requires --release-after-cooling")
+    if args.release_cell_set is not None or args.release_cut_box is not None:
+        raise ValueError("--release-stages is exclusive with --release-cell-set / --release-cut-box "
+                         "(give each stage its own cut_box)")
+    text = str(spec).strip()
+    if not text.startswith("["):
+        with open(text, encoding="utf-8") as stream:
+            text = stream.read()
+    raw = json.loads(text)
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("--release-stages must be a non-empty JSON list")
+    stages, tags = [], set()
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) - _RELEASE_STAGE_KEYS or "tag" not in entry:
+            raise ValueError(f"release stage {entry!r}: keys must be within {sorted(_RELEASE_STAGE_KEYS)}, tag required")
+        tag = str(entry["tag"])
+        if not tag or not all(c.isalnum() or c in "_-" for c in tag) or tag in tags:
+            raise ValueError(f"release stage tag {tag!r} must be unique and [A-Za-z0-9_-]")
+        tags.add(tag)
+        mode = entry.get("anchor_mode", args.release_anchor_mode)
+        if mode not in _RELEASE_STAGE_ANCHORS:
+            raise ValueError(f"release stage {tag}: anchor_mode must be one of {_RELEASE_STAGE_ANCHORS}")
+        boxes = {}
+        for key in ("cut_box", "anchor_box"):
+            value = entry.get(key)
+            if value is not None:
+                value = [float(v) for v in value]
+                if len(value) != 6 or any(value[2 * i] > value[2 * i + 1] for i in range(3)):
+                    raise ValueError(f"release stage {tag}: {key} must be [xmin, xmax, ymin, ymax, zmin, zmax]")
+            boxes[key] = value
+        if mode == "box" and boxes["anchor_box"] is None:
+            raise ValueError(f"release stage {tag}: anchor_mode box requires anchor_box")
+        stages.append({"tag": tag, "anchor_mode": mode, "cut_box": boxes["cut_box"],
+                       "anchor_box": boxes["anchor_box"], "vtk_name": f"release_{tag}.vtu"})
+    return stages
+
+
 def make_thermal_solver_options(
     temperature_old,
     *,
@@ -947,8 +1007,13 @@ def main():
             else (
                 "geometric_box_diagnostic"
                 if args.release_cut_box is not None
-                else "none"
+                else ("staged" if getattr(args, "release_stages", None) is not None else "none")
             )
+        ),
+        "release_stages": (
+            resolve_release_stages(args)
+            if args.release_after_cooling and getattr(args, "release_stages", None) is not None
+            else None
         ),
         "paper_release_gate_eligible": release_cell_set is not None,
         "cooling_temperature_schedule": {
@@ -1443,7 +1508,21 @@ def main():
         last_dT_quad = dT_quad
         T_old = T_new
 
-    if args.release_after_cooling:
+    release_stages = resolve_release_stages(args) if args.release_after_cooling else []
+    if release_stages:
+        # the stage body only rebinds these names (list copies / np.where), never mutates them in place
+        _release_base_params = mechanics_params
+        _release_base_flow_quad = last_flow_curve_active_quad
+    for _release_stage in release_stages:
+        # every stage starts from the same as-built state (stages are not chained)
+        mechanics_params = _release_base_params
+        last_flow_curve_active_quad = _release_base_flow_quad
+        _stage_anchor_mode = _release_stage["anchor_mode"]
+        _stage_cut_box = _release_stage["cut_box"]
+        _stage_anchor_box = _release_stage["anchor_box"]
+        if _release_stage["tag"] is not None:
+            print(f"release stage {_release_stage['tag']}: anchor {_stage_anchor_mode}, "
+                  f"cut box {_stage_cut_box}, anchor box {_stage_anchor_box}")
         release_point_fields = None
         # The cut mask comes first: rigid-body anchors are chosen from printed
         # material that SURVIVES the cut. Raft/support cells count as printed
@@ -1453,8 +1532,8 @@ def main():
         release_cut_box_values = None
         if release_cell_set is not None:
             release_cut_cell = onp.asarray(release_cell_set.cell_mask, dtype=bool)
-        elif args.release_cut_box is not None:
-            release_cut_box_values = [float(v) for v in args.release_cut_box]
+        elif _stage_cut_box is not None:
+            release_cut_box_values = [float(v) for v in _stage_cut_box]
             lo = onp.asarray(release_cut_box_values[0::2])
             hi = onp.asarray(release_cut_box_values[1::2])
             release_cut_cell = onp.all(
@@ -1467,11 +1546,11 @@ def main():
         )
         if release_cell_set is not None:
             release_bc = exact_release_bc
-        elif args.release_anchor_mode == "box":
-            if args.release_anchor_box is None:
+        elif _stage_anchor_mode == "box":
+            if _stage_anchor_box is None:
                 raise ValueError("--release-anchor-mode box requires --release-anchor-box")
-            release_bc = make_box_anchor_mechanics_bc(points, args.release_anchor_box)
-        elif args.release_anchor_mode == "symmetry_plane":
+            release_bc = make_box_anchor_mechanics_bc(points, _stage_anchor_box)
+        elif _stage_anchor_mode == "symmetry_plane":
             # Half model: u_n = 0 on the symmetry plane (three rigid modes) plus
             # two in-plane anchors chosen on retained printed plane nodes (the
             # other three). Same log prefix as rigid_body so the gate's
@@ -1592,7 +1671,7 @@ def main():
                 "release exact cell set: deactivating "
                 f"{int(release_cut_cell.sum())} validated support cells"
             )
-        elif args.release_cut_box is not None:
+        elif _stage_cut_box is not None:
             n_cut = int(release_cut_cell.sum())
             print(f"release cut box: deactivating {n_cut} cells in {release_cut_box_values}")
         if release_cut_cell.any():
@@ -1662,7 +1741,7 @@ def main():
                 ),
             )
         _masm = getattr(mechanics, "device_tangent_assembler", None)
-        if _masm is not None and hasattr(_masm, "release"):
+        if _masm is not None and hasattr(_masm, "release") and getattr(mechanics, "device_tangent", False):
             # the build-step K1 buffers (~0.7 GB) are not needed by the release solve (host path, own problem)
             _masm.release()
             mechanics.device_tangent = False
@@ -1706,7 +1785,7 @@ def main():
             release_point_fields["release_u_deform_y"] = _u_def[:, 1]
             release_point_fields["release_u_deform_z"] = _u_def[:, 2]
             release_point_fields["release_u_deform_mag"] = _u_def_mag
-        vtk_path = os.path.join(args.output_dir, "release.vtu")
+        vtk_path = os.path.join(args.output_dir, _release_stage["vtk_name"])
         save_step(
             release_mechanics.fes[0],
             T_old,
