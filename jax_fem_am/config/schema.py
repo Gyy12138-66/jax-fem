@@ -364,6 +364,12 @@ def build_parser(config=None):
                         help="Content-addressed JSON artifact containing the exact zero-based solver cells "
                              "removed for release. Mutually exclusive with --release-cut-box; formal "
                              "paper runs must use this option instead of an unverified geometric box.")
+    parser.add_argument("--source-exclude-powder", dest="source_exclude_powder", action="store_true",
+                        default=cfg(config, "source_exclude_powder", False),
+                        help="The laser source deposits nothing in the --powder-elset cells (they still conduct and "
+                             "store heat). Needed for a wide flash beam on a mesh with lateral powder: without it the "
+                             "flash heats the whole layer, powder included. Also drops the latent-heat support and "
+                             "front-loss band on powder. Default off (unchanged).")
     parser.add_argument("--mechanics-cells", choices=("all", "solid"),
                         default=cfg(config, "mechanics_cells", "all"),
                         help="solid: build the mechanics problem on the non-powder cells only (thermal-only powder "

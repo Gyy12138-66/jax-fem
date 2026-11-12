@@ -889,6 +889,8 @@ def main():
     cell_centroids, cell_build_coord, substrate_cell, support_cell = classify_cells(points, cells, build_axis_id, build_sign, base_coord, args)
     if args.powder_solid_E is not None and args.powder_elset is None:
         raise ValueError("--powder-solid-E requires --powder-elset")
+    if getattr(args, "source_exclude_powder", False) and args.powder_elset is None:
+        raise ValueError("--source-exclude-powder requires --powder-elset")
     if args.powder_elset is not None:
         permanent_powder_cell = read_inp_cell_set(args.inp, args.powder_elset, len(cells))
         # Permanent powder is never substrate/support/printed; the geometric
@@ -1278,6 +1280,15 @@ def main():
             surface_mask_quad = thermal_physical_quad
         else:
             surface_mask_quad = np.ones_like(printed_quad)
+        # In the thermal kernel the 'active' slot gates only the laser source (and the optional front-loss band
+        # and latent-heat support); material fields come from thermal_material_quads above. With
+        # --source-exclude-powder a wide flash beam deposits on the part only, not on the permanent powder at
+        # the same height (the powder still conducts and stores heat as before).
+        source_active_quad = (
+            active_quad * (1.0 - permanent_powder_quad)
+            if getattr(args, "source_exclude_powder", False)
+            else active_quad
+        )
         thermal.set_params(
             [
                 T_old,
@@ -1287,7 +1298,7 @@ def main():
                 args.beam_radius,
                 args.source_depth,
                 state.laser_switch,
-                active_quad,
+                source_active_quad,
                 rho_quad,
                 cp_quad,
                 conductivity_quad,
