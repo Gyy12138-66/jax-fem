@@ -287,13 +287,14 @@ _RELEASE_STAGE_KEYS = {"tag", "anchor_mode", "cut_box", "anchor_box"}
 
 
 def resolve_release_stages(args):
-    """Release solves to run after the final cooling, each from the SAME as-built state.
+    """Release solves to run after the final cooling, in order, like the successive cuts on the real part.
 
     Without ``--release-stages`` this is one stage built from the legacy options (anchor mode, cut box, anchor box)
     writing ``release.vtu`` - the behaviour before the option existed. With it (JSON list, inline or a file path),
-    every entry ``{"tag", "anchor_mode", "cut_box"?, "anchor_box"?}`` is solved independently and written to
+    every entry ``{"tag", "anchor_mode", "cut_box"?, "anchor_box"?}`` is one released configuration written to
     ``release_<tag>.vtu``: e.g. a part separated from the machine with its plate section (no cut), then the same
-    part with its legs cut (a cut box). Stages are not chained; differences between stages are taken afterwards.
+    part with its legs cut (a cut box). Each stage is solved with the as-built loads from the plastic state the
+    previous stage committed (eps_p / eps_ref / eqp); cut boxes are absolute and must grow from stage to stage.
     """
     spec = getattr(args, "release_stages", None)
     if spec is None:
@@ -1510,12 +1511,17 @@ def main():
 
     release_stages = resolve_release_stages(args) if args.release_after_cooling else []
     if release_stages:
-        # the stage body only rebinds these names (list copies / np.where), never mutates them in place
-        _release_base_params = mechanics_params
+        _release_base_params = list(mechanics_params)
         _release_base_flow_quad = last_flow_curve_active_quad
+        _stage_carry_eqp = None
+        _stage_prev_cut = None
     for _release_stage in release_stages:
-        # every stage starts from the same as-built state (stages are not chained)
-        mechanics_params = _release_base_params
+        # Stages run in order like the cuts on the real part: the loads, temperatures and flow-curve mask are the
+        # as-built ones, the plastic state is the one the previous stage committed (eps_p / eps_ref through the v06
+        # adapter registry, eqp carried here explicitly), and each stage's cut must contain the previous stage's.
+        mechanics_params = list(_release_base_params)
+        if _stage_carry_eqp is not None:
+            mechanics_params[-1] = _stage_carry_eqp
         last_flow_curve_active_quad = _release_base_flow_quad
         _stage_anchor_mode = _release_stage["anchor_mode"]
         _stage_cut_box = _release_stage["cut_box"]
@@ -1540,6 +1546,12 @@ def main():
                 (cell_centroids >= lo[None, :]) & (cell_centroids <= hi[None, :]),
                 axis=1,
             )
+        if _stage_prev_cut is not None and bool(onp.any(_stage_prev_cut & (~release_cut_cell))):
+            raise ValueError(
+                f"release stage {_release_stage['tag']}: its cut must contain the previous stage's cut "
+                f"({int((_stage_prev_cut & (~release_cut_cell)).sum())} cells would be restored)"
+            )
+        _stage_prev_cut = release_cut_cell
         retained_printed_cell = onp.asarray(last_printed_cell, dtype=bool) & (~release_cut_cell)
         printed_node_ids = onp.unique(
             onp.asarray(cells)[retained_printed_cell].reshape(-1)
@@ -1769,6 +1781,7 @@ def main():
         # acceleration solver patch routes this solve to a direct factorization.
         release_mechanics.prefer_direct_linear_solver = True
         u_release = run_mechanics(release_mechanics, u_guess, mechanics_params, mechanics_newton_overrides)
+        _stage_carry_eqp = mechanics_params[-1]   # the v06 adapter commits the release eqp into params[-1]
         quad_stress = release_mechanics.compute_cell_stress(u_release[0], mechanics_params)
         # Release deformation with the best-fit rigid-body motion of the retained
         # printed nodes removed: independent of the anchor gauge (2026-09-24).
