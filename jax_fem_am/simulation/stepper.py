@@ -946,6 +946,9 @@ def main():
         args,
     )
     physical_layer_id_cell = onp.asarray(physical_layer_id_cell, dtype=onp.int32)
+    # Geometric layer of every cell (same rule as the part), kept before the fixture/powder ids are zeroed: the
+    # permanent powder is spread layer by layer with the part (see the time loop).
+    geometric_layer_id_cell = physical_layer_id_cell.copy()
     physical_layer_id_cell[
         substrate_cell | support_cell | permanent_powder_cell
     ] = 0
@@ -1077,6 +1080,8 @@ def main():
     last_flow_curve_active_quad = None
     permanent_powder_quad = make_quad_scalar(
         permanent_powder_cell.astype(onp.float64), thermal.fes[0].num_quads)
+    permanent_powder_any = bool(permanent_powder_cell.any())
+    last_powder_front_layer = -1
     island_mode = getattr(args, "mechanics_island_deferral", "off")
     island_deferral = island_mode in ("node", "face")
     island_anchor_cell = substrate_cell | support_cell
@@ -1180,15 +1185,28 @@ def main():
             active_cell = printed_cell
             cooling_only_cell = onp.zeros_like(active_cell, dtype=bool)
 
-        # A named permanent-powder ELSET is a separate, step-0 physical domain:
-        # it is never printed and never enters the part phase-history update.
-        # Keep it out of layer masks even when its geometric layer interval
-        # intersects the current recoated layer.
+        # A named permanent-powder ELSET is never printed and never enters the part phase-history update, so it
+        # stays out of the part layer masks. It is spread layer by layer with the part, as on the machine (D-04:
+        # activation follows the recoat, layers not yet spread are void): a powder cell joins the thermal domain
+        # when the part has been printed up to its geometric layer, and is void before that. (Until 2026-11-12
+        # the whole powder ELSET was present from step 0 at full build height.) Nodes that join the domain
+        # carry the initial temperature, at which the inactive-node Dirichlet set held them.
         printed_cell &= ~permanent_powder_cell
         active_cell &= ~permanent_powder_cell
         cooling_only_cell &= ~permanent_powder_cell
-        thermal_active_cell = active_cell | permanent_powder_cell
-        thermal_physical_cell = printed_cell | permanent_powder_cell
+        if permanent_powder_any:
+            _printed_part = printed_cell & (~substrate_cell) & (~support_cell)
+            powder_front_layer = int(geometric_layer_id_cell[_printed_part].max()) if _printed_part.any() else 0
+            powder_active_cell = permanent_powder_cell & (geometric_layer_id_cell <= powder_front_layer)
+            if powder_front_layer != last_powder_front_layer:
+                print(f"powder spread to layer {powder_front_layer}: {int(powder_active_cell.sum())}/"
+                      f"{int(permanent_powder_cell.sum())} powder cells in the thermal domain "
+                      f"(step {state.global_step})")
+                last_powder_front_layer = powder_front_layer
+        else:
+            powder_active_cell = permanent_powder_cell
+        thermal_active_cell = active_cell | powder_active_cell
+        thermal_physical_cell = printed_cell | powder_active_cell
 
         active_quad = make_quad_scalar(thermal_active_cell.astype(onp.float64), thermal.fes[0].num_quads)
         printed_quad = make_quad_scalar(printed_cell.astype(onp.float64), thermal.fes[0].num_quads)
@@ -1360,8 +1378,11 @@ def main():
         # mechanics_material_quads() still weakens powder/mushy/liquid regions.
         mechanical_active_quad = printed_quad
         if args.powder_solid_E is not None:
-            # weak-solid powder carries load during the build (Kaess 2023)
-            mechanical_active_quad = np.maximum(printed_quad, permanent_powder_quad)
+            # weak-solid powder carries load during the build (Kaess 2023) - the powder spread so far
+            mechanical_active_quad = np.maximum(
+                printed_quad,
+                make_quad_scalar(powder_active_cell.astype(onp.float64), thermal.fes[0].num_quads),
+            )
         T_mech_quad = clamp_mechanics_temperature(T_quad, args.mechanics_temperature_floor)
         dT_quad = (T_mech_quad - T_ref_quad) * mechanical_active_quad
         active_factor_quad, E_quad, alpha_quad, poisson_quad, yield_quad, hardening_quad = mechanics_material_quads(T_mech_quad, mechanical_active_quad, phase_quad, args, tables)
