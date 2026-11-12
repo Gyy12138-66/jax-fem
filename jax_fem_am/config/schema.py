@@ -364,6 +364,12 @@ def build_parser(config=None):
                         help="Content-addressed JSON artifact containing the exact zero-based solver cells "
                              "removed for release. Mutually exclusive with --release-cut-box; formal "
                              "paper runs must use this option instead of an unverified geometric box.")
+    parser.add_argument("--mechanics-cells", choices=("all", "solid"),
+                        default=cfg(config, "mechanics_cells", "all"),
+                        help="solid: build the mechanics problem on the non-powder cells only (thermal-only powder "
+                             "carries no mechanics; requires --powder-elset, no --powder-solid-E, the strict "
+                             "layer_on_scan/void domain and the v06 runner). Same node numbering and outputs; the "
+                             "per-cell mechanics memory scales with the solid cells. Default all (unchanged).")
     parser.add_argument("--release-stages",
                         default=cfg(config, "release_stages", None),
                         help="Several release solves in order, like successive cuts on the real part: a JSON list, "

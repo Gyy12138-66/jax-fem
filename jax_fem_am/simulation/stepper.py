@@ -820,8 +820,25 @@ def main():
             stresses=np.asarray(flow_curve_table.stresses),
         )
     )
+    # --mechanics-cells solid: thermal-only powder carries no mechanics, so the mechanics problem is built on the
+    # other cells only (full point array: node numbering, displacements and Dirichlet sets are unchanged; the
+    # v06 adapter slices per-cell inputs and scatters per-cell outputs). Powder-only nodes belong to no
+    # contributing cell and are held by the strict-domain inactive-node Dirichlet set.
+    mechanics_mesh = mesh
+    mechanics_cell_ids = None
+    if getattr(args, "mechanics_cells", "all") == "solid":
+        if args.powder_elset is None or args.powder_solid_E is not None:
+            raise ValueError("--mechanics-cells solid requires --powder-elset with thermal-only powder "
+                             "(no --powder-solid-E)")
+        if not strict_active_domain:
+            raise ValueError("--mechanics-cells solid requires the strict layer_on_scan/void active domain")
+        _powder_for_mech = read_inp_cell_set(args.inp, args.powder_elset, len(cells))
+        mechanics_cell_ids = onp.flatnonzero(~_powder_for_mech)
+        mechanics_mesh = Mesh(points, onp.asarray(cells)[mechanics_cell_ids], ele_type=ele_type)
+        print(f"mechanics on solid cells only: {len(mechanics_cell_ids)}/{len(cells)} cells "
+              f"({int(_powder_for_mech.sum())} thermal-only powder cells left out)")
     mechanics = ThermoMechanical(
-        mesh=mesh,
+        mesh=mechanics_mesh,
         vec=3,
         dim=3,
         ele_type=ele_type,
@@ -839,7 +856,12 @@ def main():
         ),
     )
 
+    if mechanics_cell_ids is not None:
+        if not hasattr(mechanics, "set_cell_subset"):
+            raise ValueError("--mechanics-cells solid needs the v06 adapter (run through jax_fem_am.simulation.runner)")
+        mechanics.set_cell_subset(mechanics_cell_ids, len(cells))
     # Same mesh, element and quadrature: reuse the thermal problem's per-cell geometry (~0.6 GB on 0119).
+    # (With a cell subset the arrays differ in shape and nothing is shared.)
     shared_geometry = share_cell_geometry(thermal, mechanics)
     if shared_geometry:
         print(f"[share-geometry] mechanics reuses the thermal {', '.join(sorted(shared_geometry))} "
@@ -1297,7 +1319,14 @@ def main():
         activation_step_cell[newly_printed] = state.global_step
         max_temperature_cell = onp.maximum(max_temperature_cell, cell_T)
 
-        T_quad = mechanics.fes[0].convert_from_dof_to_quad(T_new)
+        if mechanics_cell_ids is None:
+            T_quad = mechanics.fes[0].convert_from_dof_to_quad(T_new)
+        else:
+            # Gauss-point temperatures on ALL cells with the MECHANICS shape values (the thermal fe's shape_vals
+            # are the vertex collocation of --thermal-mass-lumping); same expression as convert_from_dof_to_quad.
+            T_quad = np.sum(
+                T_new[thermal.fes[0].cells][:, None, :, :] * mechanics.fes[0].shape_vals[None, :, :, None], axis=2
+            )
 
         # Phase/solidification history belongs to all printed material, not only
         # to the current thermal active window. This is important when a moving
@@ -1760,7 +1789,7 @@ def main():
             mechanics.device_tangent_chunks = False
             print("[device-assembly] mechanics K1 buffers released before the release solve")
         release_mechanics = ThermoMechanical(
-            mesh=mesh,
+            mesh=mechanics_mesh,
             vec=3,
             dim=3,
             ele_type=ele_type,
@@ -1769,6 +1798,8 @@ def main():
             additional_info=(args.mechanics_model, args.yield_saturation_stress,
                              0.0, 0.0, (), bbar_enabled, flow_curve),
         )
+        if mechanics_cell_ids is not None:
+            release_mechanics.set_cell_subset(mechanics_cell_ids, len(cells))
         release_mechanics.set_flow_curve_active_mask(
             last_flow_curve_active_quad
         )
@@ -1800,7 +1831,7 @@ def main():
             release_point_fields["release_u_deform_mag"] = _u_def_mag
         vtk_path = os.path.join(args.output_dir, _release_stage["vtk_name"])
         save_step(
-            release_mechanics.fes[0],
+            thermal.fes[0] if mechanics_cell_ids is not None else release_mechanics.fes[0],
             T_old,
             u_release[0],
             vtk_path,

@@ -1164,6 +1164,15 @@ class _PetscTangentCache:
         n = problem.num_total_dofs_all_vars
         coo_i = onp.asarray(problem.I, dtype=PETSc.IntType)
         coo_j = onp.asarray(problem.J, dtype=PETSc.IntType)
+        # Rows with no diagonal entry in the cell pattern (nodes that belong to no cell of the problem, e.g. powder-
+        # only nodes of a mechanics problem built on a cell subset) get an explicit zero diagonal, so zeroRows can
+        # put the Dirichlet 1 there. Patterns with every diagonal present (all runs before 2026-11-12) are unchanged.
+        has_diag = onp.zeros(n, dtype=bool)
+        has_diag[coo_i[coo_i == coo_j]] = True
+        self.pad_diag = onp.flatnonzero(~has_diag).astype(PETSc.IntType)
+        if len(self.pad_diag):
+            coo_i = onp.concatenate([coo_i, self.pad_diag])
+            coo_j = onp.concatenate([coo_j, self.pad_diag])
         self.mat = PETSc.Mat().createAIJ(size=(n, n))
         self.mat.setOption(PETSc.Mat.Option.KEEP_NONZERO_PATTERN, True)
         self.mat.setPreallocationCOO(coo_i, coo_j)
@@ -1191,6 +1200,8 @@ class _PetscTangentCache:
     def update(self, problem):
         self._refresh_bc_rows(problem)
         values = onp.asarray(problem.V, dtype=onp.float64)
+        if len(self.pad_diag):
+            values = onp.concatenate([values, onp.zeros(len(self.pad_diag), dtype=onp.float64)])
         self.mat.setValuesCOO(values)
         self.mat.assemble()
         for row_inds in self.bc_row_inds_list:

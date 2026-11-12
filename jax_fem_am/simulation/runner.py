@@ -274,6 +274,14 @@ def install_output_state_wrapper(base_module):
         if tensor is None:
             return
         tensor = np.asarray(tensor)
+        build = REGISTRY.build_problem
+        if (
+            tensor.shape != expected_shape
+            and getattr(build, "_jfa_cells", None) is not None
+            and tensor.shape[0] == len(build._jfa_cells)
+        ):
+            # mechanics on a cell subset: tensor state is subset sized
+            tensor = build._full(tensor)
         if tensor.shape != expected_shape:
             raise ValueError(
                 f"{name} tensor shape {tensor.shape} does not match "
@@ -425,6 +433,7 @@ def install_v06_adapter(base_module, profiler=None):
         return True
 
     np = base_module.np
+    onp = base_module.onp
     jax = base_module.jax
     BaseMech = base_module.ThermoMechanical
     original_thermal = base_module.TransientThermal
@@ -554,6 +563,44 @@ def install_v06_adapter(base_module, profiler=None):
             )
             return active_factor[0] * stress
 
+        # --- mechanics on a cell subset (--mechanics-cells solid, high-real 2026-11-12) -------------------
+        # The problem is built on the solid cells only (full point array, so node numbering, displacements and
+        # Dirichlet sets are unchanged); every per-cell array the stepper hands in has the FULL cell count and is
+        # sliced here, every per-cell result handed back is scattered to the full count. The tensor state
+        # (_eps_p_state / _eps_ref_state, REGISTRY.eps_p / eps_ref) stays subset sized; the output wrapper
+        # scatters it for the VTU.
+        _jfa_cells = None
+        _jfa_n_full = None
+
+        def set_cell_subset(self, cell_ids, n_full):
+            ids = onp.asarray(cell_ids, dtype=onp.int64)
+            if len(ids) != len(self.fes[0].cells):
+                raise ValueError("cell subset size does not match the mechanics mesh")
+            self._jfa_cells = np.asarray(ids)
+            self._jfa_n_full = int(n_full)
+
+        def _sub(self, x):
+            if self._jfa_cells is None or x is None:
+                return x
+            shape = getattr(x, "shape", None)
+            if shape is not None and len(shape) >= 1 and shape[0] == self._jfa_n_full:
+                return x[self._jfa_cells]
+            return x
+
+        def _full(self, x, base=None):
+            if self._jfa_cells is None or x is None:
+                return x
+            x = np.asarray(x)
+            if base is None:
+                base = np.zeros((self._jfa_n_full,) + x.shape[1:], dtype=x.dtype)
+            return base.at[self._jfa_cells].set(x)
+
+        def set_flow_curve_active_mask(self, selector):
+            return BaseMech.set_flow_curve_active_mask(self, self._sub(selector))
+
+        def set_powder_surface_mask(self, printed_cell_mask):
+            return BaseMech.set_powder_surface_mask(self, self._sub(printed_cell_mask))
+
         def _effective_dT(self, dT_quad):
             return effective_thermal_increment(
                 dT_quad,
@@ -562,7 +609,7 @@ def install_v06_adapter(base_module, profiler=None):
 
         def set_params(self, params):
             BaseMech._require_flow_curve_mask_bound(self)
-            effective_params = list(params)
+            effective_params = [self._sub(p) for p in params]
             effective_params[1] = self._effective_dT(effective_params[1])
             self.internal_vars = effective_params + [
                 self._eps_p_state,
@@ -585,6 +632,9 @@ def install_v06_adapter(base_module, profiler=None):
             alpha_quad,
             dT_quad,
         ):
+            event_mask = self._sub(event_mask)
+            alpha_quad = self._sub(alpha_quad)
+            dT_quad = self._sub(dT_quad)
             u_grads = self._u_grads(sol)
             total_strain = 0.5 * (
                 u_grads + np.swapaxes(u_grads, -1, -2)
@@ -663,7 +713,7 @@ def install_v06_adapter(base_module, profiler=None):
                 yield_quad,
                 hardening_quad,
                 eqp_old_quad,
-            ) = params
+            ) = [self._sub(p) for p in params]
             dT_quad = self._effective_dT(dT_quad)
             selector = (
                 self._flow_curve_active_mask
@@ -691,15 +741,16 @@ def install_v06_adapter(base_module, profiler=None):
                 poisson_quad,
             )
             return {
-                "stress_quad": stress,
-                "vm_quad": base_module.von_mises_from_stress(stress),
-                "elastic_strain_quad": elastic_strain,
+                "stress_quad": self._full(stress),
+                "vm_quad": self._full(base_module.von_mises_from_stress(stress)),
+                "elastic_strain_quad": self._full(elastic_strain),
             }
 
         def compute_eqp_update(self, sol, params):
             BaseMech._require_flow_curve_mask_bound(self)
             if self.mechanics_model != "j2_plastic":
                 return params[-1]
+            eqp_old_full = params[-1]
             (
                 T_quad,
                 dT_quad,
@@ -710,7 +761,7 @@ def install_v06_adapter(base_module, profiler=None):
                 yield_quad,
                 hardening_quad,
                 eqp_old_quad,
-            ) = params
+            ) = [self._sub(p) for p in params]
             dT_quad = self._effective_dT(dT_quad)
 
             selector = (
@@ -734,6 +785,9 @@ def install_v06_adapter(base_module, profiler=None):
                 selector,
             )
             self._eps_p_state = eps_p_new
+            if self._jfa_cells is not None:
+                # cells outside the subset keep their eqp (they carry no mechanics)
+                eqp_new = self._full(eqp_new, base=np.asarray(eqp_old_full))
             REGISTRY.eps_p = eps_p_new
             REGISTRY.eqp = eqp_new
             if REGISTRY.build_problem is None:
@@ -741,7 +795,7 @@ def install_v06_adapter(base_module, profiler=None):
             return eqp_new
 
         def reset_remelted_state(self, remelted):
-            mask = np.asarray(remelted, dtype=bool)[..., 0]
+            mask = np.asarray(self._sub(remelted), dtype=bool)[..., 0]
             self._eps_p_state = np.where(
                 mask[..., None, None], 0.0, self._eps_p_state
             )
@@ -764,11 +818,12 @@ def install_v06_adapter(base_module, profiler=None):
             and mechanics is not REGISTRY.build_problem
         )
         if is_state_safe and REGISTRY.relaxation_mask is not None:
-            if REGISTRY.relaxation_mask.shape != mechanics._relaxation_mask.shape:
+            relaxation_mask = mechanics._sub(REGISTRY.relaxation_mask)
+            if relaxation_mask.shape != mechanics._relaxation_mask.shape:
                 raise ValueError(
                     "relaxation_mask shape does not match mechanics state shape"
                 )
-            mechanics._relaxation_mask = REGISTRY.relaxation_mask
+            mechanics._relaxation_mask = relaxation_mask
 
         build_problem = REGISTRY.build_problem
         cold_reset = REGISTRY.pending_cold_reset
@@ -784,7 +839,7 @@ def install_v06_adapter(base_module, profiler=None):
             # eps_p), so the anchor stays at the last above-T_cut capture
             # while the plastic memory is erased. eqp was already zeroed in
             # the lifecycle wrapper.
-            cold_cell_mask = np.asarray(cold_reset, dtype=bool)[..., 0]
+            cold_cell_mask = np.asarray(mechanics._sub(cold_reset), dtype=bool)[..., 0]
             fold = cold_cell_mask[..., None, None]
             mechanics._eps_ref_state = np.where(
                 fold,
@@ -808,6 +863,7 @@ def install_v06_adapter(base_module, profiler=None):
                 continue
             if not hasattr(build_problem, "capture_stress_free_reference"):
                 raise ValueError(f"{name} exists without a v06 build problem")
+            event_mask = build_problem._sub(event_mask)
             if event_mask.shape != build_problem._relaxation_mask.shape:
                 raise ValueError(
                     f"{name} shape does not match build mechanics state shape"
