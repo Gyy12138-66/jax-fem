@@ -5,6 +5,23 @@ from __future__ import annotations
 import jax.numpy as jnp
 
 
+def anneal_eqp(eqp, T_quad, active_quad, annealing_temperature):
+    """COMSOL Annealing: reset the hardening variable while T >= Ta.
+
+    Applies to every active point (part and fixture, as COMSOL's Annealing
+    subnode applies to the whole Plasticity domain). Only the equivalent
+    plastic strain is reset; the plastic strain tensor, the stress-free
+    reference and therefore the stress are left as they are, so a point whose
+    stress exceeds the softened yield surface returns to it at the next
+    mechanics solve.
+    """
+    eqp = jnp.asarray(eqp)
+    hot = (jnp.asarray(active_quad) > 0.5) & (
+        jnp.asarray(T_quad) >= float(annealing_temperature)
+    )
+    return jnp.where(hot, jnp.zeros_like(eqp), eqp)
+
+
 def effective_thermal_increment(dT, relaxation_managed):
     """Clip positive increments above a stress-relaxation reference.
 

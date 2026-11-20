@@ -34,12 +34,17 @@ def update_phase_reference_and_eqp(T_quad, active_quad, phase_quad, T_ref_quad, 
         "phase_history_model",
         "legacy_reset",
     )
-    if history_model not in ("legacy_reset", "paper_irreversible"):
+    if history_model not in ("legacy_reset", "paper_irreversible", "comsol_activation"):
         raise ValueError(
-            "phase_history_model must be 'legacy_reset' or "
-            "'paper_irreversible'"
+            "phase_history_model must be 'legacy_reset', "
+            "'paper_irreversible' or 'comsol_activation'"
         )
-    paper_irreversible = history_model == "paper_irreversible"
+    # comsol_activation (F4 D1) shares the irreversible history: COMSOL's
+    # Activation with a temperature expression locked by `wasactive` -- the
+    # point is activated stress free at its first solidification and stays
+    # active through later remelts. It differs from paper_irreversible only in
+    # the stiffness of the not-yet-activated melt (materials.phases).
+    paper_irreversible = history_model in ("paper_irreversible", "comsol_activation")
     active = active_quad > 0.5
     fixture = (phase_quad == STATE_SUBSTRATE) | (phase_quad == STATE_SUPPORT)
     non_fixture = active & (~fixture)

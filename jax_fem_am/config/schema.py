@@ -95,15 +95,28 @@ def build_parser(config=None):
     parser.add_argument("--no-surface-active-mask", dest="surface_active_mask", action="store_false")
     parser.add_argument(
         "--phase-history-model",
-        choices=("legacy_reset", "paper_irreversible"),
+        choices=("legacy_reset", "paper_irreversible", "comsol_activation"),
         default=cfg(config, "phase_history_model", "legacy_reset"),
         help=(
             "History contract. legacy_reset preserves the historical "
             "stress-relaxation/remelt controls; paper_irreversible freezes "
             "the Kaess powder-to-solid switch, first reference, eqp and "
-            "tensor plastic history."
+            "tensor plastic history. comsol_activation (F4 D1): the same "
+            "irreversible history (stress-free activation at first "
+            "solidification, locked through remelts, no T_cut), with the "
+            "not-yet-solidified material scaled by --activation-scale-factor "
+            "as COMSOL's Activation does; pair with --annealing-temperature."
         ),
     )
+    parser.add_argument("--activation-scale-factor", type=float,
+                        default=cfg(config, "activation_scale_factor", 1.0e-5),
+                        help="comsol_activation only: stiffness factor of printed material that has not yet "
+                             "solidified (COMSOL Activation scale factor, default 1e-5).")
+    parser.add_argument("--annealing-temperature", type=float,
+                        default=cfg(config, "annealing_temperature", None),
+                        help="COMSOL Annealing (F4 D7): while an active point is at or above this "
+                             "temperature (K) its equivalent plastic strain (hardening variable) is reset; "
+                             "plastic strain tensor and stress are kept. Default off.")
     parser.add_argument("--reset-plastic-on-solidify", dest="reset_plastic_on_solidify", action="store_true",
                         default=cfg(config, "reset_plastic_on_solidify", False),
                         help="Legacy-reset-only welding semantics: zero the equivalent plastic strain when material "

@@ -18,6 +18,7 @@ from jax_fem_am.materials.j2 import (  # noqa: E402
     elastic_strain_from_stress,
 )
 from jax_fem_am.domain.lifecycle import (  # noqa: E402
+    anneal_eqp,
     effective_thermal_increment,
     update_stress_free_reference,
 )
@@ -97,11 +98,23 @@ def install_phase_lifecycle_wrapper(base_module):
             eqp_quad,
             args,
         )
+        annealing_temperature = getattr(args, "annealing_temperature", None)
+        if annealing_temperature is not None and annealing_temperature > 0.0:
+            # COMSOL Annealing (F4 D7): hardening variables reset while the
+            # point is at or above Ta; plastic strain tensor, stress-free
+            # reference and stress are untouched (lifecycle.anneal_eqp).
+            result = (
+                result[0],
+                result[1],
+                anneal_eqp(result[2], T_quad, active_quad, annealing_temperature),
+                result[3],
+                result[4],
+            )
         REGISTRY.eqp = result[2]
         newly_solidified = result[3]
         paper_irreversible = (
             getattr(args, "phase_history_model", "legacy_reset")
-            == "paper_irreversible"
+            in ("paper_irreversible", "comsol_activation")
         )
         if paper_irreversible:
             no_relaxation = np.zeros_like(

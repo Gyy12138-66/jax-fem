@@ -443,6 +443,16 @@ def mechanics_material_quads(T_quad, active_quad, phase_quad, args, tables):
             np.where(is_liquid, liquid_factor, inactive_factor),
         ),
     )
+    if getattr(args, "phase_history_model", "legacy_reset") == "comsol_activation":
+        # COMSOL Activation (F4 D1): every printed point that has not yet
+        # solidified (powder state, melt, mushy) is "not active" -- stiffness
+        # times the activation scale factor (COMSOL default 1e-5), no thermal
+        # strain; activation at first solidification is locked (events.py).
+        active_factor_quad = np.where(
+            is_solid_like,
+            1.0,
+            float(getattr(args, "activation_scale_factor", 1.0e-5)),
+        )
     active_factor_quad = (
         active_factor_quad * active_quad
         + inactive_factor * (1.0 - active_quad)
