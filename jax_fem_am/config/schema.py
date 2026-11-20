@@ -516,6 +516,13 @@ def build_parser(config=None):
                              "under J2 flow (checkerboard hydrostatic pressure). On TET4 the strain "
                              "is element-constant, so B-bar is an exact no-op - TET4 locking needs a "
                              "hex mesh (or nodal averaging, not implemented).")
+    parser.add_argument("--mechanics-bbar-thermal", choices=("consistent", "legacy"),
+                        default=cfg(config, "mechanics_bbar_thermal", "consistent"),
+                        help="Eigenstrains under B-bar. consistent (default, F4 N2 2026-11-20): the element "
+                             "average acts on the volumetric part of eps - eps_ref - eps_th, matching the "
+                             "strain discretizations as COMSOL does. legacy: only tr(grad u) is averaged "
+                             "(runs before 2026-11-20); it suppresses bending driven by an in-element "
+                             "temperature gradient (D-layer M2: -100%% at one element per section).")
     parser.add_argument("--mechanics-direct-solver", action="store_true",
                         default=cfg(config, "mechanics_direct_solver", False),
                         help="Hybrid solver mode: route every mechanics solve (build steps and "

@@ -623,7 +623,21 @@ def install_v06_adapter(base_module, profiler=None):
         # _u_grads is inherited from the v03 base class: it applies B-bar
         # (element-average volumetric strain) when the problem was built
         # with bbar=True, keeping the state-update strain measure identical
-        # to the residual's.
+        # to the residual's. With the consistent B-bar (F4 N2) the averaged
+        # eigenstrain trace also carries tr(eps_ref): internal var 10 in the
+        # kernel, _eps_ref_state here.
+
+        def _bbar_eigen_trace(self, cell_internal_vars):
+            base = BaseMech._bbar_eigen_trace(self, cell_internal_vars)
+            if base is None:
+                return None
+            return base + np.trace(cell_internal_vars[10], axis1=-2, axis2=-1)
+
+        def _eigen_trace_quads(self, alpha_quad, dT_quad):
+            base = BaseMech._eigen_trace_quads(self, alpha_quad, dT_quad)
+            if base is None:
+                return None
+            return base + np.trace(self._eps_ref_state, axis1=-2, axis2=-1)
 
         def capture_stress_free_reference(
             self,
@@ -635,11 +649,13 @@ def install_v06_adapter(base_module, profiler=None):
             event_mask = self._sub(event_mask)
             alpha_quad = self._sub(alpha_quad)
             dT_quad = self._sub(dT_quad)
-            u_grads = self._u_grads(sol)
+            effective_dT = self._effective_dT(dT_quad)
+            # strain measure of the residual, with the eps_ref in force at
+            # this solve (the capture makes the point exactly stress free)
+            u_grads = self._u_grads(sol, self._eigen_trace_quads(alpha_quad, effective_dT))
             total_strain = 0.5 * (
                 u_grads + np.swapaxes(u_grads, -1, -2)
             )
-            effective_dT = self._effective_dT(dT_quad)
             thermal_scalar = alpha_quad * effective_dT
             thermal_strain = thermal_scalar[..., None] * np.eye(self.dim)
             self._eps_ref_state = update_stress_free_reference(
@@ -721,7 +737,7 @@ def install_v06_adapter(base_module, profiler=None):
                 else np.zeros_like(active_quad[..., :1])
             )
             stress = self._v06_batched("stress", self.stress_fn)(
-                self._u_grads(sol),
+                self._u_grads(sol, self._eigen_trace_quads(alpha_quad, dT_quad)),
                 T_quad,
                 dT_quad,
                 active_quad,
@@ -770,7 +786,7 @@ def install_v06_adapter(base_module, profiler=None):
                 else np.zeros_like(active_quad[..., :1])
             )
             eqp_new, eps_p_new = self._v06_batched("eqp", self._eqp_one_quad)(
-                self._u_grads(sol),
+                self._u_grads(sol, self._eigen_trace_quads(alpha_quad, dT_quad)),
                 T_quad,
                 dT_quad,
                 active_quad,

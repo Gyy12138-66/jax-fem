@@ -15,6 +15,15 @@ from jax_fem_am.materials.j2 import PlasticState, radial_return
 
 
 class ThermoMechanical(Problem):
+    # B-bar treatment of the eigenstrains (F4 N2). "consistent": the element
+    # average acts on tr(eps - eps_ref - eps_th) (strain discretizations
+    # matched, as COMSOL's Solid Mechanics sets up automatically); "legacy":
+    # only tr(grad u) is averaged, which suppresses bending driven by an
+    # in-element temperature gradient (D layer M2: w = 0 at one element per
+    # section). Read at kernel trace time; the stepper sets it from
+    # --mechanics-bbar-thermal before building the problems.
+    bbar_thermal = "consistent"
+
     def custom_init(self, mechanics_model, yield_saturation=None, foundation_stiffness=0.0,
                     powder_foundation_stiffness=0.0, powder_plane_axes=(), bbar=False,
                     flow_curve=None):
@@ -198,6 +207,15 @@ class ThermoMechanical(Problem):
             theta = np.trace(u_grads, axis1=-2, axis2=-1)           # (num_quads,)
             theta_bar = np.sum(theta * JxW) / vol
             u_grads_bar = u_grads + ((theta_bar - theta) / dim)[:, None, None] * eye
+            # Consistent B-bar (F4 N2, 2026-11-20): bar the volumetric part
+            # of the MECHANICAL strain eps - eps_ref - eps_th, not only of
+            # grad u. Shifting grad u by (theta_e - mean theta_e)/dim with
+            # theta_e the eigenstrain trace leaves tr(eps_mech) element
+            # constant; deviatoric parts are untouched.
+            theta_e = self._bbar_eigen_trace(cell_internal_vars)
+            if theta_e is not None:
+                theta_e_bar = np.sum(theta_e * JxW) / vol
+                u_grads_bar = u_grads_bar + ((theta_e - theta_e_bar) / dim)[:, None, None] * eye
 
             sigma = jax.vmap(tensor_map)(u_grads_bar, *cell_internal_vars)
             p = np.trace(sigma, axis1=-2, axis2=-1) / dim           # (num_quads,)
@@ -212,12 +230,35 @@ class ThermoMechanical(Problem):
 
         return kernel
 
-    def _u_grads(self, sol):
+    def _bbar_thermal_consistent(self):
+        return (getattr(self, "bbar", False)
+                and getattr(self, "bbar_thermal", "consistent") == "consistent")
+
+    def _bbar_eigen_trace(self, cell_internal_vars):
+        """Per-quad trace of the eigenstrain inside the B-bar kernel (one cell).
+
+        Base problem: thermal strain alpha * dT * I (internal vars 4 and 1),
+        trace dim * alpha * dT. Subclasses carrying a stress-free reference
+        add tr(eps_ref). None selects the legacy kernel (grad u only).
+        """
+        if not self._bbar_thermal_consistent():
+            return None
+        return self.dim * cell_internal_vars[4][:, 0] * cell_internal_vars[1][:, 0]
+
+    def _eigen_trace_quads(self, alpha_quad, dT_quad):
+        """Same eigenstrain trace on all cells, (num_cells, num_quads), for _u_grads."""
+        if not self._bbar_thermal_consistent():
+            return None
+        return self.dim * alpha_quad[..., 0] * dT_quad[..., 0]
+
+    def _u_grads(self, sol, eigen_trace=None):
         """Displacement gradients at quad points, B-barred when enabled.
 
         Every consumer of strain outside the residual (stress output, eqp
         update, stress-free reference capture) must use the SAME strain
-        measure as the residual, so the barring lives here.
+        measure as the residual, so the barring lives here. ``eigen_trace``
+        (num_cells, num_quads) applies the consistent shift of the kernel; pass
+        what _eigen_trace_quads returns for the same internal variables.
         """
         u_grads = np.sum(
             np.take(sol, self.fes[0].cells, axis=0)[:, None, :, :, None]
@@ -226,9 +267,13 @@ class ThermoMechanical(Problem):
         if getattr(self, "bbar", False):
             JxW = self.fes[0].JxW                      # (num_cells, num_quads)
             theta = np.trace(u_grads, axis1=-2, axis2=-1)
-            theta_bar = (np.sum(theta * JxW, axis=1, keepdims=True)
-                         / np.sum(JxW, axis=1, keepdims=True))
-            u_grads = u_grads + ((theta_bar - theta) / self.dim)[..., None, None] * np.eye(self.dim)
+            vol = np.sum(JxW, axis=1, keepdims=True)
+            theta_bar = np.sum(theta * JxW, axis=1, keepdims=True) / vol
+            shift = theta_bar - theta
+            if eigen_trace is not None:
+                eigen_bar = np.sum(eigen_trace * JxW, axis=1, keepdims=True) / vol
+                shift = shift + (eigen_trace - eigen_bar)
+            u_grads = u_grads + (shift / self.dim)[..., None, None] * np.eye(self.dim)
         return u_grads
 
     def get_surface_maps(self):
@@ -327,7 +372,7 @@ class ThermoMechanical(Problem):
     def compute_cell_stress(self, sol, params):
         self._require_flow_curve_mask_bound()
         T_quad, dT_quad, active_factor_quad, young_quad, alpha_quad, poisson_quad, yield_quad, hardening_quad, eqp_old_quad = params
-        u_grads = self._u_grads(sol)
+        u_grads = self._u_grads(sol, self._eigen_trace_quads(alpha_quad, dT_quad))
         selector = (
             self._flow_curve_active_mask
             if self.flow_curve is not None
@@ -357,7 +402,7 @@ class ThermoMechanical(Problem):
             return params[-1]
 
         T_quad, dT_quad, active_factor_quad, young_quad, alpha_quad, poisson_quad, yield_quad, hardening_quad, eqp_old_quad = params
-        u_grads = self._u_grads(sol)
+        u_grads = self._u_grads(sol, self._eigen_trace_quads(alpha_quad, dT_quad))
 
         def one_quad(u_grad, T, dT, active_factor, young, alpha, poisson, yield_stress, hardening, eqp_old, flow_curve_active):
             update = ThermoMechanical._material_point_update(

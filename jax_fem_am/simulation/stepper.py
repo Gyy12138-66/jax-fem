@@ -433,8 +433,12 @@ def main():
             "HEX8 meshes require --quadrature-order 2 (2x2x2 Gauss): the "
             "single-point rule is rank-deficient (hourglass modes)")
     bbar_enabled = {"auto": ele_type == "HEX8", "on": True, "off": False}[args.mechanics_bbar]
+    # Read by the B-bar kernel at trace time (class attribute, so it reaches
+    # the build and release problems and the v06 state-safe subclass).
+    ThermoMechanical.bbar_thermal = getattr(args, "mechanics_bbar_thermal", "consistent")
     print(f"mesh element type: {ele_type}; mechanics B-bar: "
-          f"{'ON' if bbar_enabled else 'OFF'} (--mechanics-bbar {args.mechanics_bbar})")
+          f"{'ON' if bbar_enabled else 'OFF'} (--mechanics-bbar {args.mechanics_bbar}, "
+          f"eigenstrains {ThermoMechanical.bbar_thermal})")
     if ele_type == "HEX8" and not bbar_enabled:
         print("WARNING: HEX8 without B-bar volumetric-locks under J2 flow "
               "(checkerboard hydrostatic pressure); comparison arms only.")
