@@ -112,6 +112,12 @@ def build_parser(config=None):
                         default=cfg(config, "activation_scale_factor", 1.0e-5),
                         help="comsol_activation only: stiffness factor of printed material that has not yet "
                              "solidified (COMSOL Activation scale factor, default 1e-5).")
+    parser.add_argument("--activation-fallback", choices=("none", "first_cooling"),
+                        default=cfg(config, "activation_fallback", "none"),
+                        help="comsol_activation only. first_cooling: a printed point that has not melted is "
+                             "activated stress free at the first step its temperature falls after it was heated "
+                             "(its local peak). For slab-lumped flash builds, where the slab bottom next to the "
+                             "plate may never reach the solidus (F4 2026-11-20, registered deviation). Default none.")
     parser.add_argument("--annealing-temperature", type=float,
                         default=cfg(config, "annealing_temperature", None),
                         help="COMSOL Annealing (F4 D7): while an active point is at or above this "

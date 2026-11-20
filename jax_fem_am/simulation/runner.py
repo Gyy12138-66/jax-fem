@@ -49,6 +49,10 @@ class _StateRegistry:
         self.pending_cold_reset = None
         self.relaxation_mask = None
         self.relaxation_hot = None
+        # --activation-fallback first_cooling (comsol_activation only)
+        self.fallback_prev_T = None
+        self.fallback_heated = None
+        self.fallback_activations = 0
         self.args = None
         self.step_states = None
         self.thermal_ledger = None
@@ -110,6 +114,57 @@ def install_phase_lifecycle_wrapper(base_module):
                 result[3],
                 result[4],
             )
+        if (
+            getattr(args, "activation_fallback", "none") == "first_cooling"
+            and getattr(args, "phase_history_model", "legacy_reset") == "comsol_activation"
+        ):
+            # F4 (2026-11-20), registered deviation: with geometry lumped
+            # into slabs the flash lands on the slab top, and the bottom
+            # quadrature points of a slab next to the plate may never reach
+            # the solidus although every real point melted when its own
+            # layer was scanned. A printed point that has not melted is
+            # activated stress free at the first step its temperature falls
+            # after it was heated (its local peak) -- COMSOL expression
+            # (wasmelted && T < Ts) || (!wasmelted && heated && dT/dt < 0)
+            # || wasactive. Melted points keep the solidification rule.
+            T_now = np.asarray(T_quad)
+            fixture = (
+                (phase_quad == base_module.STATE_SUBSTRATE)
+                | (phase_quad == base_module.STATE_SUPPORT)
+            )
+            never_melted = (
+                (active_quad > 0.5)
+                & (~fixture)
+                & (result[0] == base_module.STATE_POWDER)
+            )
+            prev = REGISTRY.fallback_prev_T
+            heated = REGISTRY.fallback_heated
+            if prev is None or prev.shape != T_now.shape:
+                prev = T_now
+                heated = np.zeros(T_now.shape, dtype=bool)
+            heated = never_melted & (heated | (T_now > prev + 1.0))
+            fire = heated & (T_now < prev)
+            REGISTRY.fallback_prev_T = T_now
+            REGISTRY.fallback_heated = heated & (~fire)
+            if bool(np.any(fire)):
+                REGISTRY.fallback_activations += int(np.sum(fire))
+                print(
+                    "activation fallback (first_cooling): %d quadrature points "
+                    "activated at T %.0f-%.0f K (total %d)"
+                    % (
+                        int(np.sum(fire)),
+                        float(np.min(np.where(fire, T_now, np.inf))),
+                        float(np.max(np.where(fire, T_now, -np.inf))),
+                        REGISTRY.fallback_activations,
+                    )
+                )
+                result = (
+                    np.where(fire, base_module.STATE_SOLID, result[0]),
+                    np.where(fire, T_now, result[1]),
+                    result[2],
+                    result[3] | fire,
+                    result[4],
+                )
         REGISTRY.eqp = result[2]
         newly_solidified = result[3]
         paper_irreversible = (
