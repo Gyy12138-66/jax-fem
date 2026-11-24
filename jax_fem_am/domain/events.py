@@ -39,12 +39,19 @@ def update_phase_reference_and_eqp(T_quad, active_quad, phase_quad, T_ref_quad, 
             "phase_history_model must be 'legacy_reset', "
             "'paper_irreversible' or 'comsol_activation'"
         )
-    # comsol_activation (F4 D1) shares the irreversible history: COMSOL's
-    # Activation with a temperature expression locked by `wasactive` -- the
-    # point is activated stress free at its first solidification and stays
-    # active through later remelts. It differs from paper_irreversible only in
-    # the stiffness of the not-yet-activated melt (materials.phases).
+    # comsol_activation (F4 D1): by default (activation_remelt="none") it shares
+    # the irreversible history of paper_irreversible (COMSOL Activation with a
+    # temperature expression locked by `wasactive`), differing only in melt
+    # stiffness (materials.phases). With activation_remelt="solidus" (F4 R1,
+    # 2026-11-24) the wasactive lock is removed: a solidified point reheated to
+    # T >= solidus_temperature deactivates back to mushy/liquid and reactivates
+    # stress free with zero plastic history when it cools below solidus.
+    remelt_solidus = (
+        history_model == "comsol_activation"
+        and getattr(args, "activation_remelt", "none") == "solidus"
+    )
     paper_irreversible = history_model in ("paper_irreversible", "comsol_activation")
+    irreversible_phase = paper_irreversible and (not remelt_solidus)
     active = active_quad > 0.5
     fixture = (phase_quad == STATE_SUBSTRATE) | (phase_quad == STATE_SUPPORT)
     non_fixture = active & (~fixture)
@@ -66,7 +73,7 @@ def update_phase_reference_and_eqp(T_quad, active_quad, phase_quad, T_ref_quad, 
         )
         old_was_solid = phase_quad == STATE_SOLID
         became_solid = cold & old_was_melted
-        if paper_irreversible:
+        if irreversible_phase:
             powder_or_transient = (
                 (phase_quad == STATE_POWDER)
                 | (phase_quad == STATE_VOID)
@@ -118,7 +125,15 @@ def update_phase_reference_and_eqp(T_quad, active_quad, phase_quad, T_ref_quad, 
 
     if paper_irreversible:
         T_ref_value = T_quad
-        eqp_new = eqp_quad
+        if remelt_solidus:
+            wipe_eqp = (
+                (phase_new == STATE_LIQUID)
+                | (phase_new == STATE_MUSHY)
+                | newly_solidified
+            )
+            eqp_new = np.where(wipe_eqp, np.zeros_like(eqp_quad), eqp_quad)
+        else:
+            eqp_new = eqp_quad
     else:
         relax_temperature = getattr(
             args,

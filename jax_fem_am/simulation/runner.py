@@ -167,9 +167,14 @@ def install_phase_lifecycle_wrapper(base_module):
                 )
         REGISTRY.eqp = result[2]
         newly_solidified = result[3]
-        paper_irreversible = (
-            getattr(args, "phase_history_model", "legacy_reset")
-            in ("paper_irreversible", "comsol_activation")
+        history_model = getattr(args, "phase_history_model", "legacy_reset")
+        remelt_solidus = (
+            history_model == "comsol_activation"
+            and getattr(args, "activation_remelt", "none") == "solidus"
+        )
+        paper_irreversible = history_model in (
+            "paper_irreversible",
+            "comsol_activation",
         )
         if paper_irreversible:
             no_relaxation = np.zeros_like(
@@ -178,7 +183,36 @@ def install_phase_lifecycle_wrapper(base_module):
             )
             REGISTRY.relaxation_mask = no_relaxation
             REGISTRY.relaxation_hot = no_relaxation
-            reference_event = newly_solidified
+            if remelt_solidus:
+                # F4 R1 (2026-11-24): COMSOL Activation without wasactive lock
+                # + Set Variables on remelt (T >= Ts). Wipe plastic strain and
+                # re-anchor eps_ref on every melted step and at resolidification
+                # so remelted points carry no residual stress, no thermal strain
+                # jump, and no prior plastic memory upon cooling below Ts.
+                new_melted = (
+                    (result[0] == base_module.STATE_LIQUID)
+                    | (result[0] == base_module.STATE_MUSHY)
+                )
+                wipe_plastic = new_melted | newly_solidified
+                if bool(np.any(wipe_plastic)):
+                    eqp_wiped = np.where(
+                        wipe_plastic,
+                        np.zeros_like(result[2]),
+                        result[2],
+                    )
+                    result = (
+                        result[0],
+                        result[1],
+                        eqp_wiped,
+                        result[3],
+                        result[4],
+                    )
+                    REGISTRY.eqp = eqp_wiped
+                    if REGISTRY.build_problem is not None:
+                        REGISTRY.build_problem.reset_remelted_state(wipe_plastic)
+                reference_event = newly_solidified | new_melted
+            else:
+                reference_event = newly_solidified
         else:
             active = active_quad > 0.5
             fixture = (
