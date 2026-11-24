@@ -53,6 +53,8 @@ class _StateRegistry:
         self.fallback_prev_T = None
         self.fallback_heated = None
         self.fallback_activations = 0
+        # --activation-remelt solidus_keep_ref (F4 R1-A): tracks first solidification
+        self.ever_solidified = None
         self.args = None
         self.step_states = None
         self.thermal_ledger = None
@@ -168,9 +170,10 @@ def install_phase_lifecycle_wrapper(base_module):
         REGISTRY.eqp = result[2]
         newly_solidified = result[3]
         history_model = getattr(args, "phase_history_model", "legacy_reset")
+        remelt_mode = getattr(args, "activation_remelt", "none")
         remelt_solidus = (
             history_model == "comsol_activation"
-            and getattr(args, "activation_remelt", "none") == "solidus"
+            and remelt_mode in ("solidus", "solidus_keep_ref")
         )
         paper_irreversible = history_model in (
             "paper_irreversible",
@@ -184,11 +187,15 @@ def install_phase_lifecycle_wrapper(base_module):
             REGISTRY.relaxation_mask = no_relaxation
             REGISTRY.relaxation_hot = no_relaxation
             if remelt_solidus:
-                # F4 R1 (2026-11-24): COMSOL Activation without wasactive lock
-                # + Set Variables on remelt (T >= Ts). Wipe plastic strain and
-                # re-anchor eps_ref on every melted step and at resolidification
-                # so remelted points carry no residual stress, no thermal strain
-                # jump, and no prior plastic memory upon cooling below Ts.
+                # F4 R1 / R1-A (2026-11-24): remelt deactivation at T >= Ts.
+                # Always wipe eqp and eps_p on melted and newly solidified
+                # points (COMSOL Set Variables).
+                # - solidus (R1): re-anchor eps_ref on every melted step and at
+                #   resolidification.
+                # - solidus_keep_ref (R1-A): lock eps_ref at FIRST
+                #   solidification only (nominal geometry, prevents multi-flash
+                #   Lagrangian vertical collapse while eliminating hot solid
+                #   ratcheting via alpha=0 and eqp/eps_p wipe).
                 new_melted = (
                     (result[0] == base_module.STATE_LIQUID)
                     | (result[0] == base_module.STATE_MUSHY)
@@ -210,7 +217,18 @@ def install_phase_lifecycle_wrapper(base_module):
                     REGISTRY.eqp = eqp_wiped
                     if REGISTRY.build_problem is not None:
                         REGISTRY.build_problem.reset_remelted_state(wipe_plastic)
-                reference_event = newly_solidified | new_melted
+                if remelt_mode == "solidus_keep_ref":
+                    prev_ever = REGISTRY.ever_solidified
+                    if prev_ever is None or prev_ever.shape != newly_solidified.shape:
+                        prev_ever = np.zeros_like(newly_solidified, dtype=bool)
+                    was_ever_solid = prev_ever | (
+                        phase_quad == base_module.STATE_SOLID
+                    )
+                    first_solidification = newly_solidified & (~was_ever_solid)
+                    REGISTRY.ever_solidified = was_ever_solid | newly_solidified
+                    reference_event = first_solidification
+                else:
+                    reference_event = newly_solidified | new_melted
             else:
                 reference_event = newly_solidified
         else:

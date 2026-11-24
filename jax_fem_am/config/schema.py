@@ -118,14 +118,14 @@ def build_parser(config=None):
                              "activated stress free at the first step its temperature falls after it was heated "
                              "(its local peak). For slab-lumped flash builds, where the slab bottom next to the "
                              "plate may never reach the solidus (F4 2026-11-20, registered deviation). Default none.")
-    parser.add_argument("--activation-remelt", choices=("none", "solidus"),
+    parser.add_argument("--activation-remelt", choices=("none", "solidus", "solidus_keep_ref"),
                         default=cfg(config, "activation_remelt", "none"),
                         help="comsol_activation only. none (default): once solidified, a point stays active "
-                             "through later remelts (COMSOL wasactive lock). solidus: a solidified point reheated "
-                             "to T >= solidus_temperature deactivates back to mushy/liquid (zero thermal strain, "
-                             "stress and plastic history cleared) and reactivates stress free with zero plastic "
-                             "strain upon cooling below solidus_temperature (COMSOL Activation without wasactive "
-                             "+ Set Variables; F4 R1, 2026-11-24).")
+                             "through later remelts (COMSOL wasactive lock). solidus: remelt at T >= Ts "
+                             "deactivates to mushy/liquid, wipes eqp/eps_p and re-anchors eps_ref (F4 R1). "
+                             "solidus_keep_ref: keeps eps_ref locked at first solidification (nominal height, "
+                             "no multi-flash vertical collapse) while T >= Ts sets alpha=0 and clears eqp/eps_p "
+                             "(COMSOL Activation with wasactive + Set Variables; F4 R1-A, 2026-11-24).")
     parser.add_argument("--annealing-temperature", type=float,
                         default=cfg(config, "annealing_temperature", None),
                         help="COMSOL Annealing (F4 D7): while an active point is at or above this "

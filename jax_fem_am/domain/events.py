@@ -48,7 +48,8 @@ def update_phase_reference_and_eqp(T_quad, active_quad, phase_quad, T_ref_quad, 
     # stress free with zero plastic history when it cools below solidus.
     remelt_solidus = (
         history_model == "comsol_activation"
-        and getattr(args, "activation_remelt", "none") == "solidus"
+        and getattr(args, "activation_remelt", "none")
+        in ("solidus", "solidus_keep_ref")
     )
     paper_irreversible = history_model in ("paper_irreversible", "comsol_activation")
     irreversible_phase = paper_irreversible and (not remelt_solidus)
