@@ -408,6 +408,16 @@ def mechanics_material_quads(T_quad, active_quad, phase_quad, args, tables):
         is_melt = is_mushy | is_liquid
         yield_quad = np.where(is_melt, 1.0e12, yield_quad)
         hardening_quad = np.where(is_melt, 0.0, hardening_quad)
+    annealing_temperature = getattr(args, "annealing_temperature", None)
+    if annealing_temperature is not None and annealing_temperature > 0.0:
+        # COMSOL 6.3 Annealing parity (F5 Stage 2a-1): while T >= Ta, COMSOL
+        # resets epe to 0 and suspends plastic flow (d(ep) = 0, d(epe) = 0).
+        # Allowing J2 return-mapping with H > 0 during the step and wiping eqp
+        # before the next step artificially collapses yield stress and pumps
+        # spurious plastic extrusion on every step at T >= Ta.
+        is_annealed = T_quad >= float(annealing_temperature)
+        yield_quad = np.where(is_annealed, 1.0e12, yield_quad)
+        hardening_quad = np.where(is_annealed, 0.0, hardening_quad)
     inactive_factor = (
         0.0
         if uses_strict_active_domain(args)
