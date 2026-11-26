@@ -192,11 +192,13 @@ def build_parser(config=None):
                         help="Cap on the hardened yield stress (Pa), ~UTS (Ti64: ~1.15e9). Linear isotropic hardening "
                              "extrapolated past its ~10%% strain validity produced ~2 GPa fictitious von Mises at the "
                              "bottom-clamp region; the cap saturates hardening there. None keeps unbounded legacy hardening.")
-    parser.add_argument("--bottom-mechanics-bc", choices=("fixed", "elastic", "paper_minimal", "edge_minimal", "free_anchor", "symmetry_plane", "fixed_symmetry"),
+    parser.add_argument("--bottom-mechanics-bc", choices=("fixed", "elastic", "elastic_symmetry", "paper_minimal", "edge_minimal", "free_anchor", "symmetry_plane", "fixed_symmetry"),
                         default=cfg(config, "bottom_mechanics_bc", "fixed"),
                         help="'fixed' rigidly clamps the base nodes (legacy; models an infinitely stiff build plate and "
                              "concentrates fictitious stress at the clamp edge). 'elastic' replaces the clamp with a "
-                             "Winkler elastic foundation on the base faces. 'paper_minimal' restrains every bottom node "
+                             "Winkler elastic foundation on the base faces. 'elastic_symmetry' is the half-model form "
+                             "of 'elastic': Winkler foundation on the base faces AND normal displacement fixed on the "
+                             "symmetry plane. 'paper_minimal' restrains every bottom node "
                              "only in the build direction and adds three deterministic in-plane scalar restraints to "
                              "remove rigid motion while permitting thermal contraction (Kaess 2023 Section 2.3). "
                              "free_anchor applies only a 3-2-1 rigid-body anchor (three nodes, six DOF) so the whole "

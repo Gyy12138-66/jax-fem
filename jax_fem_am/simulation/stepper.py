@@ -683,6 +683,23 @@ def main():
         mechanics_bc = None
         mechanics_location_fns = [bottom]
         mechanics_foundation = args.bottom_foundation_stiffness
+    elif args.bottom_mechanics_bc == "elastic_symmetry":
+        # Half model on a compliant build plate: Winkler elastic foundation on
+        # the base faces plus u_n = 0 on the symmetry plane.
+        plane_bc, args.symmetry_plane_resolved_bc = make_symmetry_plane_only_bc(
+            points,
+            plane_axis_id=AXIS_TO_ID[args.symmetry_plane_axis],
+            side=args.symmetry_plane_side,
+        )
+        mechanics_bc = plane_bc
+        _meta = args.symmetry_plane_resolved_bc
+        mechanics_location_fns = [bottom]
+        mechanics_foundation = args.bottom_foundation_stiffness
+        print(
+            f"elastic_symmetry mechanics BC: base Winkler k_s={mechanics_foundation:.6g} Pa/m + "
+            f"u_{_meta['plane_axis']}=0 on {_meta['plane_axis']}={_meta['side']} "
+            f"({_meta['plane_axis']}={_meta['plane_value']:.9g}, {_meta['plane_nodes']} nodes)"
+        )
     elif args.bottom_mechanics_bc == "paper_minimal":
         (
             mechanics_bc,
@@ -877,11 +894,17 @@ def main():
               f"{_asm.len_V} COO values, <= {_asm.max_contributors} per slot, map {_asm.map_bytes / 2**20:.0f} MB, "
               f"built in {_asm.build_seconds:.1f} s, {_asm.ffi['arch']}")
     if mechanics_device_assembly_enabled():
-        # K1: the HEX8 tangent goes chunk by chunk into K_FF on the device; use with the free-spd-cudss solver
-        _masm = attach_mechanics_device_assembly(mechanics)
-        print(f"[device-assembly] mechanics tangent assembled on the device (K1): {_masm.n_blocks} node-pair "
-              f"blocks, upper nnz {_masm.nnz_upper}, <= {_masm.max_contributors} per block, "
-              f"map {_masm.map_bytes / 2**20:.0f} MB, built in {_masm.build_seconds:.1f} s")
+        if mechanics.boundary_inds_list:
+            print(
+                f"[device-assembly] skipped K1: mechanics has {len(mechanics.boundary_inds_list)} "
+                "surface tangent group(s) (using host tangent assembly)"
+            )
+        else:
+            # K1: the HEX8 tangent goes chunk by chunk into K_FF on the device; use with the free-spd-cudss solver
+            _masm = attach_mechanics_device_assembly(mechanics)
+            print(f"[device-assembly] mechanics tangent assembled on the device (K1): {_masm.n_blocks} node-pair "
+                  f"blocks, upper nnz {_masm.nnz_upper}, <= {_masm.max_contributors} per block, "
+                  f"map {_masm.map_bytes / 2**20:.0f} MB, built in {_masm.build_seconds:.1f} s")
 
     if getattr(args, "mechanics_direct_solver", False):
         # Hybrid mode: build-step mechanics solves go to the direct PARDISO
