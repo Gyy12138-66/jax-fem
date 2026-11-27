@@ -774,7 +774,8 @@ class Problem:
             chunks = collector.chunks if collector.chunks is not None else [cells_jac]
             weak_form_face_flat, cells_jac_face_flat = self.compute_face(cells_sol_flat, np, True,
                                                                          internal_vars_surfaces)
-            if any(int(x.shape[0]) for x in cells_jac_face_flat):
+            face_blocks = [x.reshape(-1) for x in cells_jac_face_flat if int(x.shape[0])]
+            if face_blocks and not getattr(getattr(self, "device_tangent_assembler", None), "supports_face_tangents", False):
                 raise NotImplementedError("device tangent chunks: face tangents are not supported")
             starts, start = [], 0
             for c in chunks:
@@ -783,6 +784,7 @@ class Problem:
             if start != self.num_cells:
                 raise ValueError(f"device tangent chunks cover {start} of {self.num_cells} cells")
             self.V_device_chunks = list(zip(starts, chunks))
+            self.V_device_face = face_blocks if face_blocks else None
             self.V_device = None
             self.V = None
             return self.compute_residual_vars_helper(weak_form_flat, weak_form_face_flat)

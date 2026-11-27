@@ -894,17 +894,12 @@ def main():
               f"{_asm.len_V} COO values, <= {_asm.max_contributors} per slot, map {_asm.map_bytes / 2**20:.0f} MB, "
               f"built in {_asm.build_seconds:.1f} s, {_asm.ffi['arch']}")
     if mechanics_device_assembly_enabled():
-        if mechanics.boundary_inds_list:
-            print(
-                f"[device-assembly] skipped K1: mechanics has {len(mechanics.boundary_inds_list)} "
-                "surface tangent group(s) (using host tangent assembly)"
-            )
-        else:
-            # K1: the HEX8 tangent goes chunk by chunk into K_FF on the device; use with the free-spd-cudss solver
-            _masm = attach_mechanics_device_assembly(mechanics)
-            print(f"[device-assembly] mechanics tangent assembled on the device (K1): {_masm.n_blocks} node-pair "
-                  f"blocks, upper nnz {_masm.nnz_upper}, <= {_masm.max_contributors} per block, "
-                  f"map {_masm.map_bytes / 2**20:.0f} MB, built in {_masm.build_seconds:.1f} s")
+        # K1: the HEX8 tangent goes chunk by chunk into K_FF on the device; use with the free-spd-cudss solver
+        _masm = attach_mechanics_device_assembly(mechanics)
+        _face_note = f", +{_masm.n_face_entries} face entries" if getattr(_masm, "n_face_entries", 0) else ""
+        print(f"[device-assembly] mechanics tangent assembled on the device (K1{_face_note}): {_masm.n_blocks} node-pair "
+              f"blocks, upper nnz {_masm.nnz_upper}, <= {_masm.max_contributors} per block, "
+              f"map {_masm.map_bytes / 2**20:.0f} MB, built in {_masm.build_seconds:.1f} s")
 
     if getattr(args, "mechanics_direct_solver", False):
         # Hybrid mode: build-step mechanics solves go to the direct PARDISO

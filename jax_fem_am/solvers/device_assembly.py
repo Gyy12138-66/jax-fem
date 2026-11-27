@@ -244,17 +244,40 @@ class MechDeviceAssembler:
         ne, nn = C.shape[0], int(fe.num_total_nodes)
         n = int(problem.num_total_dofs_all_vars)
         I, J = onp.asarray(problem.I), onp.asarray(problem.J)
-        if len(I) != ne * 576:
-            raise NotImplementedError("mechanics device assembly: face tangents are not supported")
+        n_cell_entries = ne * 576
+        if len(I) < n_cell_entries:
+            raise NotImplementedError("mechanics device assembly: Problem.I/J shorter than HEX8 cells")
+        I_cell, J_cell = I[:n_cell_entries], J[:n_cell_entries]
+        I_face, J_face = I[n_cell_entries:], J[n_cell_entries:]
         dofs = (3 * C[:, :, None] + onp.arange(3)).reshape(ne, 24)
         rows = onp.repeat(dofs[:, :, None], 24, 2).reshape(-1)
         cols = onp.repeat(dofs[:, None, :], 24, 1).reshape(-1)
-        if not (onp.array_equal(I, rows) and onp.array_equal(J, cols)):
+        if not (onp.array_equal(I_cell, rows) and onp.array_equal(J_cell, cols)):
             raise NotImplementedError("mechanics device assembly: Problem.I/J are not the HEX8 cell layout")
-        del I, J
+        del I, J, I_cell, J_cell
         up = rows <= cols
         ukey = onp.unique(rows[up] * n + cols[up])
         del rows, cols, up
+        self.supports_face_tangents = True
+        if I_face.size > 0:
+            f_up = onp.flatnonzero(I_face <= J_face)
+            fkey = I_face[f_up].astype(onp.int64) * n + J_face[f_up].astype(onp.int64)
+            fslot = onp.searchsorted(ukey, fkey)
+            if not onp.all(ukey[onp.minimum(fslot, ukey.size - 1)] == fkey):
+                raise RuntimeError("mechanics device assembly: face tangent entry outside HEX8 upper pattern")
+            self._face_up = jnp.asarray(f_up.astype(onp.int32))
+            self._face_slot = jnp.asarray(fslot.astype(onp.int32))
+            self._add_face = jax.jit(
+                lambda out, vf, fup, fsl: out.at[fsl].add(vf[fup]),
+                donate_argnums=(0,),
+            )
+            self.n_face_entries = int(I_face.size)
+        else:
+            self._face_up = None
+            self._face_slot = None
+            self._add_face = None
+            self.n_face_entries = 0
+        del I_face, J_face
         self.n, self.nnz_upper, self.n_cells = n, int(ukey.size), ne
         ur, uc = ukey // n, ukey % n
         self.uptr = onp.zeros(n + 1, dtype=onp.int64)
@@ -353,9 +376,12 @@ class MechDeviceAssembler:
         self._last = None
         self._pattern = None
         self._contrib = self._pos = self._diag = None
+        self._face_up = self._face_slot = None
         self.released = True
 
     def matrix(self, problem):
+        import jax.numpy as jnp
+
         if getattr(self, "released", False):
             raise RuntimeError("mechanics device assembly: assembler already released")
         chunks = getattr(problem, "V_device_chunks", None)
@@ -369,6 +395,11 @@ class MechDeviceAssembler:
             stop = start + int(arr.shape[0])
             out = self._acc(arr, self._contrib, self._pos, self._diag, out, int(start), int(stop))
         problem.V_device_chunks = None
+        face_blocks = getattr(problem, "V_device_face", None)
+        if face_blocks is not None and self._face_slot is not None:
+            vf = face_blocks[0] if len(face_blocks) == 1 else jnp.concatenate(face_blocks)
+            out = self._add_face(out, vf, self._face_up, self._face_slot)
+            problem.V_device_face = None
         values_ff = self._take(out, pattern.kidx_device)
         self._last = MechDeviceCSR(out, values_ff, pattern, self)
         self.calls += 1
