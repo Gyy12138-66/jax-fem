@@ -7,7 +7,10 @@ from jax.experimental.sparse.linalg import spsolve as jax_sparse_spsolve
 import scipy
 import time
 import logging
-from petsc4py import PETSc
+try:
+    from petsc4py import PETSc
+except ImportError:
+    PETSc = None
 from jax_fem import logger
 from jax import config
 
@@ -1209,10 +1212,79 @@ class _PetscTangentCache:
         return self.mat
 
 
+class _SciPyCSRAdapter:
+    """Lightweight CSR wrapper exposing PETSc.Mat's getSize() / getValuesCSR() when petsc4py is absent."""
+
+    def __init__(self, csr):
+        self.csr = csr
+
+    def getSize(self):
+        return self.csr.shape
+
+    def getValuesCSR(self):
+        return (
+            self.csr.indptr.astype(onp.int32, copy=False),
+            self.csr.indices.astype(onp.int32, copy=False),
+            self.csr.data,
+        )
+
+
+class _SciPyTangentCache:
+    """Pure-SciPy fallback for _PetscTangentCache when petsc4py is not installed."""
+
+    def __init__(self, problem):
+        self.n = int(problem.num_total_dofs_all_vars)
+        coo_i = onp.asarray(problem.I, dtype=onp.int32)
+        coo_j = onp.asarray(problem.J, dtype=onp.int32)
+        has_diag = onp.zeros(self.n, dtype=bool)
+        has_diag[coo_i[coo_i == coo_j]] = True
+        self.pad_diag = onp.flatnonzero(~has_diag).astype(onp.int32)
+        if len(self.pad_diag):
+            coo_i = onp.concatenate([coo_i, self.pad_diag])
+            coo_j = onp.concatenate([coo_j, self.pad_diag])
+        self.coo_i = coo_i
+        self.coo_j = coo_j
+        self.bc_versions = None
+        self.bc_row_inds_list = []
+        self._refresh_bc_rows(problem)
+
+    def _refresh_bc_rows(self, problem):
+        versions = tuple(getattr(fe, '_dirichlet_bc_version', 0) for fe in problem.fes)
+        if versions == self.bc_versions:
+            return
+        self.bc_row_inds_list = []
+        for ind, fe in enumerate(problem.fes):
+            for i in range(len(fe.node_inds_list)):
+                row_inds = onp.array(
+                    fe.node_inds_list[i] * fe.vec + fe.vec_inds_list[i] + problem.offset[ind],
+                    dtype=onp.int32,
+                )
+                self.bc_row_inds_list.append(row_inds)
+        self.bc_versions = versions
+
+    def update(self, problem):
+        self._refresh_bc_rows(problem)
+        values = onp.asarray(problem.V, dtype=onp.float64)
+        if len(self.pad_diag):
+            values = onp.concatenate([values, onp.zeros(len(self.pad_diag), dtype=onp.float64)])
+        csr = scipy.sparse.coo_matrix((values, (self.coo_i, self.coo_j)), shape=(self.n, self.n)).tocsr()
+        csr.sum_duplicates()
+        csr.sort_indices()
+        if self.bc_row_inds_list:
+            pinned = onp.zeros(self.n, dtype=bool)
+            for r in self.bc_row_inds_list:
+                if len(r):
+                    pinned[r] = True
+            rows = onp.repeat(onp.arange(self.n, dtype=onp.int32), onp.diff(csr.indptr))
+            on = pinned[rows]
+            csr.data[on] = onp.where(rows[on] == csr.indices[on], 1.0, 0.0)
+        return _SciPyCSRAdapter(csr)
+
+
 def _get_petsc_tangent_cache(problem):
     cache = getattr(problem, '_petsc_tangent_cache', None)
     if cache is None:
-        cache = _PetscTangentCache(problem)
+        cache = _PetscTangentCache(problem) if PETSc is not None else _SciPyTangentCache(problem)
         problem._petsc_tangent_cache = cache
     return cache
 
