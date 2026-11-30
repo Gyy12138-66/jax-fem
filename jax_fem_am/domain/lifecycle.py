@@ -22,6 +22,19 @@ def anneal_eqp(eqp, T_quad, active_quad, annealing_temperature):
     return jnp.where(hot, jnp.zeros_like(eqp), eqp)
 
 
+def anneal_backstress(backstress, T_quad, active_quad, annealing_temperature):
+    """Reset kinematic backstress tensor while T >= Ta (COMSOL Annealing parity)."""
+    backstress = jnp.asarray(backstress)
+    hot = (jnp.asarray(active_quad) > 0.5) & (
+        jnp.asarray(T_quad) >= float(annealing_temperature)
+    )
+    if hot.ndim == backstress.ndim - 1 and hot.shape[-1] == 1:
+        hot = hot[..., 0]
+    while hot.ndim < backstress.ndim:
+        hot = hot[..., None]
+    return jnp.where(hot, jnp.zeros_like(backstress), backstress)
+
+
 def effective_thermal_increment(dT, relaxation_managed):
     """Clip positive increments above a stress-relaxation reference.
 

@@ -17,6 +17,7 @@ class PlasticState(NamedTuple):
 
     eqp: jnp.ndarray
     eps_p: jnp.ndarray
+    backstress: jnp.ndarray | None = None
 
 
 class J2Update(NamedTuple):
@@ -232,6 +233,113 @@ def _plastic_increment_from_curve(
     return jnp.where(q_trial > current_yield, delta, 0.0)
 
 
+def _plastic_increment_mixed_linear(
+    q_trial, eqp_old, shear, yield0, h_iso, c_kin, saturation
+):
+    """Exact closed-form increment for linear mixed isotropic + Prager kinematic hardening.
+
+    Yield condition: q(s - alpha) = sigma_y_iso(eqp) where
+      sigma_y_iso(eqp) = min(yield0 + h_iso * eqp, saturation)
+      alpha_{n+1} = alpha_n + (2/3) * c_kin * delta_eps_p
+    Reduces identically to _plastic_increment when c_kin == 0.
+    """
+    three_mu_plus_c = 3.0 * shear + c_kin
+    linear_yield_old = yield0 + h_iso * eqp_old
+    finite_cap = jnp.isfinite(saturation)
+    current_yield = jnp.where(
+        finite_cap, jnp.minimum(linear_yield_old, saturation), linear_yield_old
+    )
+
+    linear_delta = jnp.maximum(
+        (q_trial - linear_yield_old) / (three_mu_plus_c + h_iso), 0.0
+    )
+    safe_h_iso = jnp.where(h_iso > 0.0, h_iso, 1.0)
+    cap_eqp = (saturation - yield0) / safe_h_iso
+    saturation_delta = jnp.maximum(
+        (q_trial - saturation) / three_mu_plus_c, 0.0
+    )
+
+    has_linear_cap = finite_cap & (h_iso > 0.0) & (saturation > yield0)
+    crosses_cap = eqp_old + linear_delta > cap_eqp
+    capped_delta = jnp.where(crosses_cap, saturation_delta, linear_delta)
+
+    constant_yield = jnp.where(finite_cap, jnp.minimum(yield0, saturation), yield0)
+    constant_delta = jnp.maximum(
+        (q_trial - constant_yield) / three_mu_plus_c, 0.0
+    )
+    no_linear_hardening = finite_cap & ~has_linear_cap
+    delta = jnp.where(
+        has_linear_cap,
+        capped_delta,
+        jnp.where(no_linear_hardening, constant_delta, linear_delta),
+    )
+    return jnp.where(q_trial > current_yield, delta, 0.0)
+
+
+def _plastic_increment_af(
+    dev_trial,
+    alpha_old,
+    eqp_old,
+    shear,
+    yield0,
+    h_iso,
+    c_kin,
+    gamma_kin,
+    saturation,
+):
+    """Exact backward-Euler increment for mixed isotropic + Armstrong-Frederick kinematic hardening.
+
+    Solves the scalar consistency equation:
+      g(dp) = q(dev_trial - theta(dp) * alpha_old)
+              - sigma_y_iso(eqp_old + dp)
+              - (3*mu + theta(dp) * c_kin) * dp = 0
+    where theta(dp) = 1 / (1 + gamma_kin * dp).
+    Uses 10 fixed safeguarded Newton steps (AD-safe for jax.jacfwd, zero NaN on elastic points).
+    """
+    three_mu = 3.0 * shear
+    xi0 = dev_trial - alpha_old
+    q0 = equivalent_stress(xi0)
+    linear_yield_old = yield0 + h_iso * eqp_old
+    finite_cap = jnp.isfinite(saturation)
+    current_yield = jnp.where(
+        finite_cap, jnp.minimum(linear_yield_old, saturation), linear_yield_old
+    )
+    is_plastic = q0 > current_yield
+
+    # Closed-form gamma=0 solution is an accurate, strictly nonnegative initial guess
+    dp_init = _plastic_increment_mixed_linear(
+        q0, eqp_old, shear, yield0, h_iso, c_kin, saturation
+    )
+
+    def newton_step(dp):
+        theta = 1.0 / (1.0 + gamma_kin * dp)
+        xi = dev_trial - theta * alpha_old
+        sq = 1.5 * jnp.sum(xi * xi)
+        pos = sq > 0.0
+        q_xi = jnp.where(pos, jnp.sqrt(jnp.where(pos, sq, 1.0)), 0.0)
+        q_safe = jnp.where(pos, q_xi, 1.0)
+        dq_ddp = jnp.where(
+            pos,
+            1.5 * gamma_kin * theta * theta * jnp.sum(xi * alpha_old) / q_safe,
+            0.0,
+        )
+        lin_y = yield0 + h_iso * (eqp_old + dp)
+        capped = finite_cap & (lin_y >= saturation)
+        sig_y = jnp.where(capped, saturation, lin_y)
+        dsig_y = jnp.where(capped, 0.0, h_iso)
+        g = q_xi - sig_y - (three_mu + theta * c_kin) * dp
+        dg = dq_ddp - dsig_y - three_mu - c_kin * theta * theta
+        # Guard slope strictly negative to guarantee well-posed Newton step
+        dg_safe = jnp.minimum(dg, -0.1 * three_mu)
+        dp_next = jnp.maximum(dp - g / dg_safe, 0.0)
+        return jnp.where(is_plastic, dp_next, 0.0)
+
+    dp = dp_init
+    for _ in range(10):
+        dp = newton_step(dp)
+    return jnp.where(is_plastic, dp, 0.0)
+
+
 def radial_return(
     *,
     strain,
@@ -245,6 +353,8 @@ def radial_return(
     temperature=None,
     flow_curve=None,
     flow_curve_active=True,
+    kinematic_fraction=0.0,
+    kinematic_gamma=0.0,
 ):
     """Return stress and committed state for one total-strain increment.
 
@@ -252,6 +362,10 @@ def radial_return(
     -1 < poisson < 0.5. An infinite saturation value disables the cap. When
     ``flow_curve`` is provided, its piecewise-linear consistency equation
     replaces the scalar yield/hardening pair and ``temperature`` is required.
+    When ``kinematic_fraction`` > 0 (beta in (0, 1]), total hardening is split
+    into isotropic ``(1 - beta) * hardening`` and kinematic ``beta * hardening``
+    (Prager linear when ``kinematic_gamma == 0``, Armstrong-Frederick nonlinear
+    when ``kinematic_gamma > 0``).
     """
     strain = 0.5 * (jnp.asarray(strain) + jnp.asarray(strain).T)
     thermal_strain = 0.5 * (
@@ -263,66 +377,136 @@ def radial_return(
     trial = lame * jnp.trace(eps_e_trial) * jnp.eye(3) + 2.0 * shear * eps_e_trial
     hydro = jnp.trace(trial) * jnp.eye(3) / 3.0
     dev_trial = trial - hydro
-    q_trial = equivalent_stress(trial)
-    scalar_delta_eqp = _plastic_increment(
-        q_trial,
-        state.eqp,
-        shear,
-        yield_stress,
-        hardening,
-        saturation,
-    )
-    if flow_curve is None:
-        delta_eqp = scalar_delta_eqp
-    else:
-        if temperature is None:
-            raise ValueError(
-                "temperature is required when flow_curve is provided"
-            )
-        curve_delta_eqp = _plastic_increment_from_curve(
+
+    use_kinematic = bool(kinematic_fraction > 0.0)
+    if not use_kinematic:
+        q_trial = equivalent_stress(trial)
+        scalar_delta_eqp = _plastic_increment(
             q_trial,
             state.eqp,
             shear,
-            temperature,
-            flow_curve,
+            yield_stress,
+            hardening,
             saturation,
         )
-        delta_eqp = jnp.where(
-            flow_curve_active,
-            curve_delta_eqp,
-            scalar_delta_eqp,
+        if flow_curve is None:
+            delta_eqp = scalar_delta_eqp
+        else:
+            if temperature is None:
+                raise ValueError(
+                    "temperature is required when flow_curve is provided"
+                )
+            curve_delta_eqp = _plastic_increment_from_curve(
+                q_trial,
+                state.eqp,
+                shear,
+                temperature,
+                flow_curve,
+                saturation,
+            )
+            delta_eqp = jnp.where(
+                flow_curve_active,
+                curve_delta_eqp,
+                scalar_delta_eqp,
+            )
+        # Guard the plastic correction with where() on BOTH the primal and the
+        # denominator: q_trial can be exactly zero (fresh stress-free material),
+        # and a subnormal floor like finfo.tiny underflows to zero when the AD
+        # chain squares it (d(1/q)/du ~ q_dot/q^2), turning the whole jacobian
+        # row into NaN. In the plastic branch q_trial >= yield >> 0, so using
+        # q_trial itself as the divisor is safe there.
+        is_plastic_step = delta_eqp > 0.0
+        q_div = jnp.where(is_plastic_step, q_trial, 1.0)
+        scale = jnp.where(
+            is_plastic_step,
+            jnp.clip(1.0 - 3.0 * shear * delta_eqp / q_div, 0.0, 1.0),
+            1.0,
         )
-    # Guard the plastic correction with where() on BOTH the primal and the
-    # denominator: q_trial can be exactly zero (fresh stress-free material),
-    # and a subnormal floor like finfo.tiny underflows to zero when the AD
-    # chain squares it (d(1/q)/du ~ q_dot/q^2), turning the whole jacobian
-    # row into NaN. In the plastic branch q_trial >= yield >> 0, so using
-    # q_trial itself as the divisor is safe there.
-    is_plastic_step = delta_eqp > 0.0
-    q_div = jnp.where(is_plastic_step, q_trial, 1.0)
-    scale = jnp.where(
-        is_plastic_step,
-        jnp.clip(1.0 - 3.0 * shear * delta_eqp / q_div, 0.0, 1.0),
-        1.0,
+        delta_eps_p = jnp.where(
+            is_plastic_step, 1.5 * delta_eqp / q_div, 0.0
+        ) * dev_trial
+        new_state = PlasticState(
+            eqp=state.eqp + delta_eqp,
+            eps_p=state.eps_p + delta_eps_p,
+            backstress=state.backstress,
+        )
+        return J2Update(
+            stress=hydro + scale * dev_trial,
+            state=new_state,
+            delta_eqp=delta_eqp,
+        )
+
+    # Mixed isotropic + kinematic (Prager or Armstrong-Frederick) return map
+    beta = float(kinematic_fraction)
+    gamma = float(kinematic_gamma)
+    h_iso = (1.0 - beta) * hardening
+    c_kin = beta * hardening
+    alpha_old = (
+        jnp.zeros((3, 3), dtype=dev_trial.dtype)
+        if state.backstress is None
+        else state.backstress
     )
-    delta_eps_p = jnp.where(
-        is_plastic_step, 1.5 * delta_eqp / q_div, 0.0
-    ) * dev_trial
+    if gamma > 0.0:
+        delta_eqp = _plastic_increment_af(
+            dev_trial,
+            alpha_old,
+            state.eqp,
+            shear,
+            yield_stress,
+            h_iso,
+            c_kin,
+            gamma,
+            saturation,
+        )
+        theta = 1.0 / (1.0 + gamma * delta_eqp)
+    else:
+        xi_trial = dev_trial - alpha_old
+        q_xi_trial = equivalent_stress(xi_trial)
+        delta_eqp = _plastic_increment_mixed_linear(
+            q_xi_trial,
+            state.eqp,
+            shear,
+            yield_stress,
+            h_iso,
+            c_kin,
+            saturation,
+        )
+        theta = 1.0
+
+    is_plastic_step = delta_eqp > 0.0
+    xi_eff = dev_trial - theta * alpha_old
+    q_xi = equivalent_stress(xi_eff)
+    q_div = jnp.where(is_plastic_step, q_xi, 1.0)
+    flow_factor = jnp.where(is_plastic_step, delta_eqp / q_div, 0.0)
+    delta_eps_p = 1.5 * flow_factor * xi_eff
+    dev_new = dev_trial - 3.0 * shear * flow_factor * xi_eff
+    alpha_new = jnp.where(
+        is_plastic_step,
+        theta * (alpha_old + c_kin * flow_factor * xi_eff),
+        alpha_old,
+    )
     new_state = PlasticState(
         eqp=state.eqp + delta_eqp,
         eps_p=state.eps_p + delta_eps_p,
+        backstress=alpha_new,
     )
     return J2Update(
-        stress=hydro + scale * dev_trial,
+        stress=hydro + dev_new,
         state=new_state,
         delta_eqp=delta_eqp,
     )
 
 
 def reset_on_remelt(state: PlasticState, remelted):
-    """Reset both hardening and tensor history at remelted quadrature points."""
+    """Reset hardening, plastic strain, and backstress at remelted quadrature points."""
     remelted = jnp.asarray(remelted, dtype=bool)
+    backstress = (
+        None
+        if state.backstress is None
+        else jnp.where(remelted[..., None, None], 0.0, state.backstress)
+    )
     return PlasticState(
         eqp=jnp.where(remelted, 0.0, state.eqp),
         eps_p=jnp.where(remelted[..., None, None], 0.0, state.eps_p),
+        backstress=backstress,
     )

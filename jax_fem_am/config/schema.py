@@ -188,6 +188,28 @@ def build_parser(config=None):
         ),
     )
     parser.add_argument("--mechanics-model", choices=("linear_elastic", "j2_plastic"), default=cfg(config, "mechanics_model", "linear_elastic"))
+    parser.add_argument(
+        "--hardening-mode",
+        choices=("isotropic", "kinematic", "mixed"),
+        default=cfg(config, "hardening_mode", "isotropic"),
+        help="J2 plastic hardening model. 'isotropic' (default) preserves pure isotropic hardening; "
+             "'kinematic' puts 100%% of H(T) into kinematic backstress (beta=1); "
+             "'mixed' splits H(T) into (1-beta)*H isotropic + beta*H kinematic.",
+    )
+    parser.add_argument(
+        "--kinematic-fraction",
+        type=float,
+        default=cfg(config, "kinematic_fraction", None),
+        help="Kinematic hardening fraction beta in [0, 1] (H_iso=(1-beta)*H, C_kin=beta*H). "
+             "Defaults to 0.0 for isotropic, 1.0 for kinematic, and 0.5 for mixed.",
+    )
+    parser.add_argument(
+        "--kinematic-gamma",
+        type=float,
+        default=cfg(config, "kinematic_gamma", 0.0),
+        help="Armstrong-Frederick nonlinear dynamic recovery parameter gamma >= 0 (dimensionless; "
+             "0.0 = exact linear Prager kinematic hardening; >0 saturates uniaxial backstress at C_kin/gamma).",
+    )
     parser.add_argument("--yield-saturation-stress", type=float, default=cfg(config, "yield_saturation_stress", None),
                         help="Cap on the hardened yield stress (Pa), ~UTS (Ti64: ~1.15e9). Linear isotropic hardening "
                              "extrapolated past its ~10%% strain validity produced ~2 GPa fictitious von Mises at the "

@@ -18,6 +18,7 @@ from jax_fem_am.materials.j2 import (  # noqa: E402
     elastic_strain_from_stress,
 )
 from jax_fem_am.domain.lifecycle import (  # noqa: E402
+    anneal_backstress,
     anneal_eqp,
     effective_thermal_increment,
     update_stress_free_reference,
@@ -45,6 +46,7 @@ class _StateRegistry:
         self.eps_p = None
         self.eqp = None
         self.eps_ref = None
+        self.backstress = None
         self.pending_reference = None
         self.pending_cold_reset = None
         self.relaxation_mask = None
@@ -109,6 +111,7 @@ def install_phase_lifecycle_wrapper(base_module):
             # COMSOL Annealing (F4 D7): hardening variables reset while the
             # point is at or above Ta; plastic strain tensor, stress-free
             # reference and stress are untouched (lifecycle.anneal_eqp).
+            # Kinematic backstress is a hardening variable and anneals alongside eqp.
             result = (
                 result[0],
                 result[1],
@@ -116,6 +119,12 @@ def install_phase_lifecycle_wrapper(base_module):
                 result[3],
                 result[4],
             )
+            if REGISTRY.build_problem is not None and hasattr(
+                REGISTRY.build_problem, "anneal_backstress_state"
+            ):
+                REGISTRY.build_problem.anneal_backstress_state(
+                    T_quad, active_quad, annealing_temperature
+                )
         if (
             getattr(args, "activation_fallback", "none") == "first_cooling"
             and getattr(args, "phase_history_model", "legacy_reset") == "comsol_activation"
@@ -442,6 +451,13 @@ def install_output_state_wrapper(base_module):
             REGISTRY.eps_ref,
             stress_shape,
         )
+        if getattr(REGISTRY.build_problem, "kinematic_fraction", 0.0) > 0.0:
+            append_tensor(
+                cell_infos,
+                "backstress",
+                REGISTRY.backstress,
+                stress_shape,
+            )
         return cell_infos
 
     make_quad_state_cell_infos._v06_output_state_wrapper = True
@@ -594,10 +610,12 @@ def install_v06_adapter(base_module, profiler=None):
             shape = (len(self.fes[0].cells), self.fes[0].num_quads, 3, 3)
             self._eps_p_state = np.zeros(shape)
             self._eps_ref_state = np.zeros(shape)
+            self._backstress_state = np.zeros(shape)
             self._relaxation_mask = np.zeros(shape[:-2] + (1,), dtype=bool)
             self.internal_vars = list(self.internal_vars) + [
                 self._eps_p_state,
                 self._eps_ref_state,
+                self._backstress_state,
             ]
             if curve_selector is not None:
                 self.internal_vars.append(curve_selector)
@@ -614,12 +632,15 @@ def install_v06_adapter(base_module, profiler=None):
             eqp_old,
             eps_p_old,
             eps_ref_old=None,
+            backstress_old=None,
             T=None,
             active_factor=None,
             flow_curve_active=None,
         ):
             if eps_ref_old is None:
                 eps_ref_old = np.zeros((self.dim, self.dim))
+            if backstress_old is None:
+                backstress_old = np.zeros((self.dim, self.dim))
             if T is None and getattr(self, "flow_curve", None) is not None:
                 raise ValueError(
                     "temperature is required for a flow-curve return map"
@@ -642,12 +663,19 @@ def install_v06_adapter(base_module, profiler=None):
                 eqp_old,
                 eps_p_old=eps_p_old,
                 eps_ref_old=eps_ref_old,
+                backstress_old=backstress_old,
                 flow_curve_active=flow_curve_active,
+            )
+            backstress_new = (
+                backstress_old
+                if update.state.backstress is None
+                else update.state.backstress
             )
             return (
                 update.stress,
                 update.delta_eqp,
                 update.state.eps_p - eps_p_old,
+                backstress_new,
             )
 
         def stress_fn(
@@ -664,9 +692,10 @@ def install_v06_adapter(base_module, profiler=None):
             eqp_old,
             eps_p_old,
             eps_ref_old,
+            backstress_old,
             flow_curve_active=None,
         ):
-            stress, _, _ = self._return_map(
+            stress, _, _, _ = self._return_map(
                 u_grad,
                 dT,
                 young,
@@ -677,6 +706,7 @@ def install_v06_adapter(base_module, profiler=None):
                 eqp_old,
                 eps_p_old,
                 eps_ref_old,
+                backstress_old=backstress_old,
                 T=T,
                 active_factor=active_factor,
                 flow_curve_active=flow_curve_active,
@@ -734,6 +764,7 @@ def install_v06_adapter(base_module, profiler=None):
             self.internal_vars = effective_params + [
                 self._eps_p_state,
                 self._eps_ref_state,
+                self._backstress_state,
             ]
             if self.flow_curve is not None:
                 self.internal_vars.append(
@@ -814,9 +845,10 @@ def install_v06_adapter(base_module, profiler=None):
             eqp_old,
             eps_p_old,
             eps_ref_old,
+            backstress_old,
             flow_curve_active,
         ):
-            _, delta_eqp, delta_eps_p = self._return_map(
+            _, delta_eqp, delta_eps_p, backstress_trial = self._return_map(
                 u_grad,
                 dT,
                 young,
@@ -827,6 +859,7 @@ def install_v06_adapter(base_module, profiler=None):
                 eqp_old,
                 eps_p_old,
                 eps_ref_old,
+                backstress_old=backstress_old,
                 T=T,
                 active_factor=active,
                 flow_curve_active=flow_curve_active,
@@ -835,6 +868,7 @@ def install_v06_adapter(base_module, profiler=None):
             return (
                 np.array([eqp_old[0] + mask * delta_eqp]),
                 eps_p_old + mask * delta_eps_p,
+                np.where(mask > 0.5, backstress_trial, backstress_old),
             )
 
         def compute_cell_stress(self, sol, params):
@@ -869,6 +903,7 @@ def install_v06_adapter(base_module, profiler=None):
                 eqp_old_quad,
                 self._eps_p_state,
                 self._eps_ref_state,
+                self._backstress_state,
                 selector,
             )
             elastic_strain = elastic_strain_from_stress(
@@ -905,7 +940,7 @@ def install_v06_adapter(base_module, profiler=None):
                 if self.flow_curve is not None
                 else np.zeros_like(active_quad[..., :1])
             )
-            eqp_new, eps_p_new = self._v06_batched("eqp", self._eqp_one_quad)(
+            eqp_new, eps_p_new, backstress_new = self._v06_batched("eqp", self._eqp_one_quad)(
                 self._u_grads(sol, self._eigen_trace_quads(alpha_quad, dT_quad)),
                 T_quad,
                 dT_quad,
@@ -918,13 +953,16 @@ def install_v06_adapter(base_module, profiler=None):
                 eqp_old_quad,
                 self._eps_p_state,
                 self._eps_ref_state,
+                self._backstress_state,
                 selector,
             )
             self._eps_p_state = eps_p_new
+            self._backstress_state = backstress_new
             if self._jfa_cells is not None:
                 # cells outside the subset keep their eqp (they carry no mechanics)
                 eqp_new = self._full(eqp_new, base=np.asarray(eqp_old_full))
             REGISTRY.eps_p = eps_p_new
+            REGISTRY.backstress = backstress_new
             REGISTRY.eqp = eqp_new
             if REGISTRY.build_problem is None:
                 REGISTRY.build_problem = self
@@ -935,7 +973,22 @@ def install_v06_adapter(base_module, profiler=None):
             self._eps_p_state = np.where(
                 mask[..., None, None], 0.0, self._eps_p_state
             )
+            self._backstress_state = np.where(
+                mask[..., None, None], 0.0, self._backstress_state
+            )
             REGISTRY.eps_p = self._eps_p_state
+            REGISTRY.backstress = self._backstress_state
+
+        def anneal_backstress_state(self, T_quad, active_quad, annealing_temperature):
+            if getattr(self, "kinematic_fraction", 0.0) <= 0.0:
+                return
+            self._backstress_state = anneal_backstress(
+                self._backstress_state,
+                self._sub(T_quad),
+                self._sub(active_quad),
+                annealing_temperature,
+            )
+            REGISTRY.backstress = self._backstress_state
 
     def run_mechanics_with_state(
         mechanics,
@@ -948,6 +1001,7 @@ def install_v06_adapter(base_module, profiler=None):
             REGISTRY.build_problem = mechanics
             REGISTRY.eps_p = mechanics._eps_p_state
             REGISTRY.eps_ref = mechanics._eps_ref_state
+            REGISTRY.backstress = mechanics._backstress_state
         is_release = (
             is_state_safe
             and REGISTRY.build_problem is not None
@@ -985,7 +1039,11 @@ def install_v06_adapter(base_module, profiler=None):
             mechanics._eps_p_state = np.where(
                 fold, 0.0, mechanics._eps_p_state
             )
+            mechanics._backstress_state = np.where(
+                fold, 0.0, mechanics._backstress_state
+            )
             REGISTRY.eps_p = mechanics._eps_p_state
+            REGISTRY.backstress = mechanics._backstress_state
             REGISTRY.eps_ref = mechanics._eps_ref_state
             REGISTRY.pending_cold_reset = np.zeros_like(
                 cold_reset, dtype=bool
@@ -1030,6 +1088,7 @@ def install_v06_adapter(base_module, profiler=None):
             for name, state, attribute in (
                 ("eps_p", REGISTRY.eps_p, "_eps_p_state"),
                 ("eps_ref", REGISTRY.eps_ref, "_eps_ref_state"),
+                ("backstress", REGISTRY.backstress, "_backstress_state"),
             ):
                 expected_shape = getattr(mechanics, attribute).shape
                 if state is None:

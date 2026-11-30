@@ -26,7 +26,7 @@ class ThermoMechanical(Problem):
 
     def custom_init(self, mechanics_model, yield_saturation=None, foundation_stiffness=0.0,
                     powder_foundation_stiffness=0.0, powder_plane_axes=(), bbar=False,
-                    flow_curve=None):
+                    flow_curve=None, kinematic_fraction=0.0, kinematic_gamma=0.0):
         # B-bar (element-average volumetric strain). jax-fem dispatches on
         # hasattr(get_tensor_map)/hasattr(get_universal_kernel) and SUMS all
         # kernels that exist, so exactly one of the two is bound per
@@ -38,6 +38,20 @@ class ThermoMechanical(Problem):
             self.get_tensor_map = self._tensor_map_getter
         self.mechanics_model = mechanics_model
         self.flow_curve = flow_curve
+        self.kinematic_fraction = float(kinematic_fraction or 0.0)
+        self.kinematic_gamma = float(kinematic_gamma or 0.0)
+        if not (0.0 <= self.kinematic_fraction <= 1.0):
+            raise ValueError(
+                f"kinematic_fraction must be in [0, 1], got {self.kinematic_fraction}"
+            )
+        if self.kinematic_gamma < 0.0:
+            raise ValueError(
+                f"kinematic_gamma must be nonnegative, got {self.kinematic_gamma}"
+            )
+        if self.flow_curve is not None and self.kinematic_fraction > 0.0:
+            raise ValueError(
+                "kinematic/mixed hardening is not yet supported together with flow_curve_table"
+            )
         # Cap on the hardened yield stress (~UTS). Linear isotropic hardening
         # extrapolated past its ~10% strain validity produced 2 GPa fictitious
         # von Mises at the bottom-clamp singularity; saturation bounds it.
@@ -102,6 +116,7 @@ class ThermoMechanical(Problem):
         eqp_old,
         eps_p_old=None,
         eps_ref_old=None,
+        backstress_old=None,
         flow_curve_active=None,
     ):
         """Run the single canonical constitutive update used by every consumer."""
@@ -136,12 +151,15 @@ class ThermoMechanical(Problem):
             and self.yield_saturation > 0.0
             else np.inf
         )
+        kin_frac = float(getattr(self, "kinematic_fraction", 0.0)) if is_plastic else 0.0
+        kin_gamma = float(getattr(self, "kinematic_gamma", 0.0)) if is_plastic else 0.0
         return radial_return(
             strain=strain,
             thermal_strain=alpha[0] * dT[0] * np.eye(self.dim),
             state=PlasticState(
                 eqp=eqp_old[0],
                 eps_p=eps_p_old,
+                backstress=backstress_old,
             ),
             young=young[0],
             poisson=nu,
@@ -151,6 +169,8 @@ class ThermoMechanical(Problem):
             temperature=T[0],
             flow_curve=flow_curve,
             flow_curve_active=curve_selector,
+            kinematic_fraction=kin_frac,
+            kinematic_gamma=kin_gamma,
         )
 
     def stress_fn(self, u_grad, T, dT, active_factor, young, alpha, poisson, yield_stress, hardening, eqp_old, flow_curve_active=None):

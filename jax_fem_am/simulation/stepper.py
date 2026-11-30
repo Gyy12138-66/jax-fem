@@ -858,6 +858,24 @@ def main():
         mechanics_mesh = Mesh(points, onp.asarray(cells)[mechanics_cell_ids], ele_type=ele_type)
         print(f"mechanics on solid cells only: {len(mechanics_cell_ids)}/{len(cells)} cells "
               f"({int(_powder_for_mech.sum())} thermal-only powder cells left out)")
+    hardening_mode = getattr(args, "hardening_mode", "isotropic") or "isotropic"
+    kin_frac_arg = getattr(args, "kinematic_fraction", None)
+    if hardening_mode == "isotropic":
+        kinematic_fraction = 0.0 if kin_frac_arg is None else float(kin_frac_arg)
+    elif hardening_mode == "kinematic":
+        kinematic_fraction = 1.0 if kin_frac_arg is None else float(kin_frac_arg)
+    elif hardening_mode == "mixed":
+        kinematic_fraction = 0.5 if kin_frac_arg is None else float(kin_frac_arg)
+    else:
+        raise ValueError(f"unknown hardening_mode {hardening_mode!r}")
+    kinematic_gamma = float(getattr(args, "kinematic_gamma", 0.0) or 0.0)
+    if not (0.0 <= kinematic_fraction <= 1.0):
+        raise ValueError(f"kinematic_fraction must be in [0, 1], got {kinematic_fraction}")
+    if kinematic_gamma < 0.0:
+        raise ValueError(f"kinematic_gamma must be nonnegative, got {kinematic_gamma}")
+    if kinematic_fraction > 0.0:
+        kin_label = "Armstrong-Frederick" if kinematic_gamma > 0.0 else "Prager linear"
+        print(f"hardening model: {hardening_mode} ({kin_label}, beta={kinematic_fraction:g}, gamma={kinematic_gamma:g})")
     mechanics = ThermoMechanical(
         mesh=mechanics_mesh,
         vec=3,
@@ -874,6 +892,8 @@ def main():
             tuple(plane_axis_ids),
             bbar_enabled,
             flow_curve,
+            kinematic_fraction,
+            kinematic_gamma,
         ),
     )
 
@@ -1850,7 +1870,8 @@ def main():
             quadrature_order=args.quadrature_order,
             dirichlet_bc_info=release_bc,
             additional_info=(args.mechanics_model, args.yield_saturation_stress,
-                             0.0, 0.0, (), bbar_enabled, flow_curve),
+                             0.0, 0.0, (), bbar_enabled, flow_curve,
+                             kinematic_fraction, kinematic_gamma),
         )
         if mechanics_cell_ids is not None:
             release_mechanics.set_cell_subset(mechanics_cell_ids, len(cells))
