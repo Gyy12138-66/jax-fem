@@ -9,9 +9,113 @@ layers on fast born-hot activation (M-A2).
 
 from __future__ import annotations
 
+import math
 import numpy as onp
 
 from jax_fem_am.process.activation import shared_node_cell_pairs
+
+
+def _unpack_table(table):
+    if table is None:
+        return None
+    if hasattr(table, "T") and hasattr(table, "values"):
+        return onp.asarray(table.T, dtype=onp.float64), onp.asarray(table.values, dtype=onp.float64)
+    xs, ys = table
+    return onp.asarray(xs, dtype=onp.float64), onp.asarray(ys, dtype=onp.float64)
+
+
+def _table_mean(table, t_lo: float, t_hi: float, fallback: float) -> float:
+    """Trapezoidal average of a (T, val) table or PropertyTable over [t_lo, t_hi]."""
+    unpacked = _unpack_table(table)
+    if unpacked is None:
+        return float(fallback)
+    xs, ys = unpacked
+    if xs.size == 0 or t_hi <= t_lo:
+        return float(fallback)
+    grid = onp.linspace(float(t_lo), float(t_hi), 65)
+    vals = onp.interp(grid, xs, ys)
+    return float(onp.trapezoid(vals, grid) / (t_hi - t_lo))
+
+
+def estimate_overmelt_flash_power(
+    *,
+    rho_powder: float,
+    rho_solid: float,
+    t_initial: float,
+    t_solidus: float,
+    t_liquidus: float,
+    latent_heat: float,
+    absorptivity: float,
+    beam_radius: float,
+    source_depth: float,
+    layer_thickness: float,
+    flash_time_s: float,
+    cp_solid: float = 500.0,
+    cp_liquid: float = 650.0,
+    k_solid: float = 20.0,
+    cp_solid_table=None,
+    k_solid_table=None,
+    superheat_factor: float = 1.15,
+    conduction_coeff: float = 0.25,
+) -> dict:
+    """First-principles overmelt volumetric flash power for M-B overhang layers.
+
+    Inverts the legacy uniform-beam exponential-depth volume heat source:
+        q_vol(z) = (2 * A * P) / (pi * r_b^2 * d_s) * exp(-(z_top - z) / d_s)
+    so that the average volumetric energy deposited over a macro-layer of
+    thickness ``layer_thickness`` during ``flash_time_s`` exceeds the exact
+    powder melting enthalpy ``h_melt`` (integrated cp(T) from T_0 to T_l plus
+    latent heat L), augmented by a 1D conductive-loss margin so the downskin
+    slab reliably crosses T_liquidus and T_anneal (avoiding sub-melting
+    first_cooling stress overshoot).
+    """
+    if absorptivity <= 0.0:
+        raise ValueError("absorptivity must be positive")
+    if beam_radius <= 0.0 or source_depth <= 0.0 or layer_thickness <= 0.0 or flash_time_s <= 0.0:
+        raise ValueError("beam_radius, source_depth, layer_thickness, and flash_time_s must be positive")
+    if t_liquidus <= t_initial:
+        raise ValueError("t_liquidus must exceed t_initial for M-B melt flash power estimation")
+
+    t_s = float(t_solidus) if t_solidus > t_initial else float(t_liquidus)
+    t_l = float(t_liquidus)
+    cp_s_mean = _table_mean(cp_solid_table, t_initial, t_s, cp_solid)
+    cp_unpacked = _unpack_table(cp_solid_table)
+    cp_at_ts = (
+        float(onp.interp(t_s, cp_unpacked[0], cp_unpacked[1]))
+        if cp_unpacked is not None
+        else float(cp_solid)
+    )
+    k_s_mean = _table_mean(k_solid_table, t_initial, t_s, k_solid)
+
+    sensible_solid = cp_s_mean * max(t_s - t_initial, 0.0)
+    sensible_mushy = 0.5 * (cp_at_ts + float(cp_liquid)) * max(t_l - t_s, 0.0)
+    h_melt_vol = float(rho_powder) * (sensible_solid + sensible_mushy + max(float(latent_heat), 0.0))
+
+    # Layer-averaged vertical deposition factor (1/h) * int_0^h exp(-u/d_s) du
+    ratio = float(layer_thickness) / float(source_depth)
+    dep_frac = (1.0 - math.exp(-ratio)) / ratio if ratio > 1e-9 else 1.0
+
+    p_adiabatic = (
+        math.pi * (float(beam_radius) ** 2) * float(source_depth) * h_melt_vol
+        / (2.0 * float(absorptivity) * dep_frac * float(flash_time_s))
+    )
+
+    # Dimensionless 1D thermal diffusion length relative to macro-layer thickness
+    alpha_s = max(k_s_mean, 1e-6) / max(float(rho_solid) * max(cp_s_mean, 1.0), 1.0)
+    diff_ratio = min(math.sqrt(alpha_s * float(flash_time_s)) / float(layer_thickness), 1.5)
+    margin = float(superheat_factor) + float(conduction_coeff) * diff_ratio
+    p_flash = p_adiabatic * margin
+
+    return {
+        "power_w": float(p_flash),
+        "p_adiabatic_w": float(p_adiabatic),
+        "h_melt_J_m3": float(h_melt_vol),
+        "cp_solid_mean": float(cp_s_mean),
+        "k_solid_mean": float(k_s_mean),
+        "dep_frac": float(dep_frac),
+        "diff_ratio": float(diff_ratio),
+        "overmelt_margin": float(margin),
+    }
 
 
 def parse_flash_layers(spec, num_layers: int) -> set[int]:

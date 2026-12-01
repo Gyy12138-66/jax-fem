@@ -73,7 +73,11 @@ from jax_fem_am.config.loaders import cfg, parse_scalar, read_config
 from jax_fem_am.config.schema import build_parser, parse_args
 from jax_fem_am.domain.events import update_phase_reference_and_eqp
 from jax_fem_am.domain.state import StepState, reset_new_cell_nodal_temperature
-from jax_fem_am.process.hybrid import detect_overhang_layers, parse_flash_layers
+from jax_fem_am.process.hybrid import (
+    detect_overhang_layers,
+    estimate_overmelt_flash_power,
+    parse_flash_layers,
+)
 from jax_fem_am.physics.mechanics import ThermoMechanical
 from jax_fem_am.physics.release import (
     load_release_cell_set,
@@ -1187,6 +1191,72 @@ def main():
                 f"remaining layers=M-A2 born-hot",
                 flush=True,
             )
+
+    hybrid_flash_power_by_layer: dict[int, float] = {}
+    hybrid_pwr_spec = getattr(args, "hybrid_flash_power", None)
+    if hybrid_enabled and hybrid_flash_layer_set and hybrid_pwr_spec is not None:
+        _pwr_str = str(hybrid_pwr_spec).strip()
+        if _pwr_str and _pwr_str.lower() != "none":
+            if _pwr_str.lower() == "auto":
+                _overmelt = float(getattr(args, "hybrid_flash_overmelt", 1.15))
+                _part_only = (~substrate_cell) & (~support_cell) & (~permanent_powder_cell)
+                for lay in sorted(hybrid_flash_layer_set):
+                    t_flash_lay = sum(
+                        float(st.dt)
+                        for st in step_states
+                        if int(st.layer_idx) + 1 == lay and float(st.laser_switch) > 0.5
+                    )
+                    if t_flash_lay <= 0.0:
+                        continue
+                    in_lay = _part_only & (physical_layer_id_cell == lay)
+                    if in_lay.any():
+                        h_lay = float(onp.max(cell_d_max[in_lay]) - onp.min(cell_d_min[in_lay]))
+                    elif args.layer_thickness is not None and args.layer_thickness > 0.0:
+                        h_lay = float(args.layer_thickness)
+                    else:
+                        h_lay = float(args.source_depth)
+                    est = estimate_overmelt_flash_power(
+                        rho_powder=float(args.rho_powder),
+                        rho_solid=float(args.rho_solid),
+                        t_initial=float(initial_temperature),
+                        t_solidus=float(args.solidus_temperature),
+                        t_liquidus=float(args.liquidus_temperature),
+                        latent_heat=float(args.latent_heat),
+                        absorptivity=float(args.absorptivity),
+                        beam_radius=float(args.beam_radius),
+                        source_depth=float(args.source_depth),
+                        layer_thickness=h_lay,
+                        flash_time_s=t_flash_lay,
+                        cp_solid=float(args.cp_solid) if args.cp_solid is not None else 500.0,
+                        cp_liquid=float(args.cp_liquid) if args.cp_liquid is not None else 650.0,
+                        k_solid=float(args.conductivity_solid) if args.conductivity_solid is not None else 20.0,
+                        cp_solid_table=tables.get("cp_solid"),
+                        k_solid_table=tables.get("k_solid"),
+                        superheat_factor=_overmelt,
+                    )
+                    hybrid_flash_power_by_layer[lay] = est["power_w"]
+                    print(
+                        f"hybrid M-B auto flash power: L{lay} h={h_lay*1e6:.1f}um "
+                        f"t_flash={t_flash_lay*1e3:.3f}ms h_melt={est['h_melt_J_m3']*1e-9:.3f}GJ/m3 "
+                        f"margin={est['overmelt_margin']:.3f} -> P_flash={est['power_w']:.4e} W",
+                        flush=True,
+                    )
+            else:
+                _p_const = float(_pwr_str)
+                if _p_const <= 0.0:
+                    raise ValueError("--hybrid-flash-power must be 'auto' or positive Watts")
+                for lay in sorted(hybrid_flash_layer_set):
+                    hybrid_flash_power_by_layer[lay] = _p_const
+                print(
+                    f"hybrid M-B flash power override: layers={sorted(hybrid_flash_layer_set)} "
+                    f"-> P_flash={_p_const:.4e} W",
+                    flush=True,
+                )
+            if hybrid_flash_power_by_layer:
+                for st in step_states:
+                    _lay = int(st.layer_idx) + 1
+                    if float(st.laser_switch) > 0.5 and _lay in hybrid_flash_power_by_layer:
+                        st.laser_power = float(hybrid_flash_power_by_layer[_lay])
 
     prescribed_temperature = None
     if getattr(args, "prescribed_temperature_file", None):

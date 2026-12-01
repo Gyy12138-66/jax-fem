@@ -6,6 +6,7 @@ import numpy as np
 from jax_fem_am.process.hybrid import (
     build_hybrid_layer_schedule,
     detect_overhang_layers,
+    estimate_overmelt_flash_power,
     parse_flash_layers,
 )
 
@@ -106,6 +107,86 @@ class HybridOverhangTest(unittest.TestCase):
         self.assertAlmostEqual(l1[0][5], 1e-6)
         self.assertAlmostEqual(l2[0][5], 1e9)
         self.assertAlmostEqual(l3[0][5], 1e-6)
+
+    def test_estimate_overmelt_flash_power_physics_scaling(self):
+        # IN625 m1 baseline (100 um slab, t_flash=2 ms, A=0.62, T0=347.05 K) -> should land near 1.15 GW
+        in625 = estimate_overmelt_flash_power(
+            rho_powder=4395.6,
+            rho_solid=8453.0,
+            t_initial=347.05,
+            t_solidus=1552.0,
+            t_liquidus=1630.0,
+            latent_heat=259000.0,
+            absorptivity=0.62,
+            beam_radius=1.0,
+            source_depth=1.0e-4,
+            layer_thickness=1.0e-4,
+            flash_time_s=2.0e-3,
+            cp_solid=540.0,
+            cp_liquid=663.0,
+            k_solid=20.0,
+        )
+        self.assertGreater(in625["power_w"], 1.05e9)
+        self.assertLess(in625["power_w"], 1.25e9)
+        self.assertGreater(in625["overmelt_margin"], 1.15)
+
+        # Exact inverse scaling with absorptivity
+        half_A = estimate_overmelt_flash_power(
+            rho_powder=4395.6,
+            rho_solid=8453.0,
+            t_initial=347.05,
+            t_solidus=1552.0,
+            t_liquidus=1630.0,
+            latent_heat=259000.0,
+            absorptivity=0.31,
+            beam_radius=1.0,
+            source_depth=1.0e-4,
+            layer_thickness=1.0e-4,
+            flash_time_s=2.0e-3,
+            cp_solid=540.0,
+            cp_liquid=663.0,
+            k_solid=20.0,
+        )
+        self.assertAlmostEqual(half_A["power_w"] / in625["power_w"], 2.0, places=6)
+
+        # Higher preheat requires strictly less flash power
+        hot_plate = estimate_overmelt_flash_power(
+            rho_powder=4395.6,
+            rho_solid=8453.0,
+            t_initial=523.15,
+            t_solidus=1552.0,
+            t_liquidus=1630.0,
+            latent_heat=259000.0,
+            absorptivity=0.62,
+            beam_radius=1.0,
+            source_depth=1.0e-4,
+            layer_thickness=1.0e-4,
+            flash_time_s=2.0e-3,
+            cp_solid=540.0,
+            cp_liquid=663.0,
+            k_solid=20.0,
+        )
+        self.assertLess(hot_plate["power_w"], in625["power_w"])
+
+        # Thicker 200 um slab requires strictly more flash power than 100 um slab
+        thick_200 = estimate_overmelt_flash_power(
+            rho_powder=4395.6,
+            rho_solid=8453.0,
+            t_initial=347.05,
+            t_solidus=1552.0,
+            t_liquidus=1630.0,
+            latent_heat=259000.0,
+            absorptivity=0.62,
+            beam_radius=1.0,
+            source_depth=2.0e-4,
+            layer_thickness=2.0e-4,
+            flash_time_s=2.0e-3,
+            cp_solid=540.0,
+            cp_liquid=663.0,
+            k_solid=20.0,
+        )
+        self.assertGreater(thick_200["power_w"], 1.5 * in625["power_w"])
+        self.assertLess(thick_200["power_w"], 2.0 * in625["power_w"])
 
 
 if __name__ == "__main__":

@@ -141,6 +141,16 @@ def build_parser(config=None):
                         default=cfg(config, "hybrid_overhang_buffer", 1),
                         help="Number of layers above each auto-detected downskin layer to keep in M-B flash mode "
                              "(default 1).")
+    parser.add_argument("--hybrid-flash-power", default=cfg(config, "hybrid_flash_power", None),
+                        help="Override laser power on M-B flash layers in hybrid mode. Pass 'auto' to compute the "
+                             "physics-based overmelt volumetric flash power automatically from the active material "
+                             "card (rho_powder, cp(T), T_l, L, absorptivity, preheat), macro-layer thickness, "
+                             "source depth, and flash duration; or pass a positive number in Watts. Default None "
+                             "uses the power column from --path-file unchanged.")
+    parser.add_argument("--hybrid-flash-overmelt", type=float,
+                        default=cfg(config, "hybrid_flash_overmelt", 1.15),
+                        help="Dimensionless superheat margin above liquidus enthalpy for --hybrid-flash-power auto "
+                             "(default 1.15; augmented by a 1D conductive-loss term so downskin slabs cross T_l).")
     parser.add_argument("--annealing-temperature", type=float,
                         default=cfg(config, "annealing_temperature", None),
                         help="COMSOL Annealing (F4 D7): while an active point is at or above this "
