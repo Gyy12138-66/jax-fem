@@ -73,6 +73,7 @@ from jax_fem_am.config.loaders import cfg, parse_scalar, read_config
 from jax_fem_am.config.schema import build_parser, parse_args
 from jax_fem_am.domain.events import update_phase_reference_and_eqp
 from jax_fem_am.domain.state import StepState, reset_new_cell_nodal_temperature
+from jax_fem_am.process.hybrid import detect_overhang_layers, parse_flash_layers
 from jax_fem_am.physics.mechanics import ThermoMechanical
 from jax_fem_am.physics.release import (
     load_release_cell_set,
@@ -1149,6 +1150,44 @@ def main():
 
     highest_printed_layer = 0
 
+    hybrid_spec = getattr(args, "hybrid_flash_layers", None)
+    hybrid_enabled = bool(hybrid_spec is not None and str(hybrid_spec).strip() != "" and str(hybrid_spec).strip().lower() != "none")
+    hybrid_flash_layer_set: set[int] = set()
+    if hybrid_enabled:
+        if str(hybrid_spec).strip().lower() == "auto":
+            hybrid_flash_layer_set, _hyb_diag = detect_overhang_layers(
+                cells,
+                cell_centroids,
+                physical_layer_id_cell,
+                substrate_cell,
+                support_cell,
+                permanent_powder_cell,
+                build_axis_id=build_axis_id,
+                build_sign=build_sign,
+                num_layers=int(args.layers),
+                overhang_threshold=float(getattr(args, "hybrid_overhang_threshold", 0.05)),
+                buffer_layers=int(getattr(args, "hybrid_overhang_buffer", 1)),
+            )
+            _ovh_summary = ", ".join(
+                f"L{d['layer']}({100.0 * d['overhang_frac']:.0f}%)"
+                for d in _hyb_diag
+                if d["detected_downskin"]
+            ) or "none"
+            print(
+                f"hybrid M-A2/M-B (auto): downskin=[{_ovh_summary}] -> "
+                f"M-B flash layers={sorted(hybrid_flash_layer_set)} "
+                f"(buffer={int(getattr(args, 'hybrid_overhang_buffer', 1))}), "
+                f"remaining layers=M-A2 born-hot",
+                flush=True,
+            )
+        else:
+            hybrid_flash_layer_set = parse_flash_layers(hybrid_spec, int(args.layers))
+            print(
+                f"hybrid M-A2/M-B (manual): M-B flash layers={sorted(hybrid_flash_layer_set)}, "
+                f"remaining layers=M-A2 born-hot",
+                flush=True,
+            )
+
     prescribed_temperature = None
     if getattr(args, "prescribed_temperature_file", None):
         prescribed_temperature = load_prescribed_temperature(
@@ -1260,30 +1299,61 @@ def main():
         # Layer activation means the quadrature point now contains powder.
         # It becomes solid only after passing through liquid/mushy and cooling.
         phase_quad = np.where((printed_quad > 0.5) & (phase_quad == STATE_VOID), STATE_POWDER, phase_quad)
-        if getattr(args, "born_phase", "powder") == "solid":
-            # Welding element-birth semantics: newly activated cells are solid
-            # metal from birth (full stiffness); a later melt still rewrites
-            # their stress-free reference through the normal lifecycle.
-            newly_born_quad = make_quad_scalar(
-                (printed_cell & (~previous_active)).astype(onp.float64),
-                thermal.fes[0].num_quads,
-            )
-            phase_quad = np.where(
-                (newly_born_quad > 0.5) & (phase_quad == STATE_POWDER),
-                STATE_SOLID,
-                phase_quad,
-            )
-        if args.reset_activation_temperature:
-            newly_printed_pre = printed_cell & (~previous_active)
+        newly_printed_pre = printed_cell & (~previous_active)
+        current_layer_num = int(state.layer_idx) + 1
+        hybrid_ma2_consolidate_cell = None
+        if hybrid_enabled:
+            is_flash_layer = current_layer_num in hybrid_flash_layer_set
             if newly_printed_pre.any():
-                activation_reset_value = (
-                    float(args.activation_reset_temperature)
-                    if args.activation_reset_temperature is not None
-                    else initial_temperature
+                if is_flash_layer:
+                    # M-B overhang layer: born as powder at initial/plate temperature for volumetric flash
+                    T_old = reset_new_cell_nodal_temperature(
+                        T_old, cells, newly_printed_pre, previous_active, initial_temperature
+                    )
+                else:
+                    # M-A2 bulk layer: born directly as solid at activation_reset_temperature (T_act)
+                    ma2_T_act = (
+                        float(args.activation_reset_temperature)
+                        if args.activation_reset_temperature is not None
+                        else initial_temperature
+                    )
+                    T_old = reset_new_cell_nodal_temperature(
+                        T_old, cells, newly_printed_pre, previous_active, ma2_T_act
+                    )
+                    ma2_born_quad = make_quad_scalar(
+                        newly_printed_pre.astype(onp.float64),
+                        thermal.fes[0].num_quads,
+                    )
+                    phase_quad = np.where(
+                        (ma2_born_quad > 0.5) & (phase_quad == STATE_POWDER),
+                        STATE_SOLID,
+                        phase_quad,
+                    )
+                    hybrid_ma2_consolidate_cell = newly_printed_pre
+        else:
+            if getattr(args, "born_phase", "powder") == "solid":
+                # Welding element-birth semantics: newly activated cells are solid
+                # metal from birth (full stiffness); a later melt still rewrites
+                # their stress-free reference through the normal lifecycle.
+                newly_born_quad = make_quad_scalar(
+                    newly_printed_pre.astype(onp.float64),
+                    thermal.fes[0].num_quads,
                 )
-                T_old = reset_new_cell_nodal_temperature(
-                    T_old, cells, newly_printed_pre, previous_active, activation_reset_value
+                phase_quad = np.where(
+                    (newly_born_quad > 0.5) & (phase_quad == STATE_POWDER),
+                    STATE_SOLID,
+                    phase_quad,
                 )
+            if args.reset_activation_temperature:
+                if newly_printed_pre.any():
+                    activation_reset_value = (
+                        float(args.activation_reset_temperature)
+                        if args.activation_reset_temperature is not None
+                        else initial_temperature
+                    )
+                    T_old = reset_new_cell_nodal_temperature(
+                        T_old, cells, newly_printed_pre, previous_active, activation_reset_value
+                    )
         T_old_quad = thermal.fes[0].convert_from_dof_to_quad(T_old)
         rho_quad, cp_quad, conductivity_quad, latent_cp_quad = thermal_material_quads(
             T_old_quad,
@@ -1407,6 +1477,17 @@ def main():
         phase_quad, T_ref_quad, eqp_quad, newly_solidified_quad, entered_melted_quad = update_phase_reference_and_eqp(
             T_quad, phase_update_quad, phase_quad, T_ref_quad, eqp_quad, args
         )
+        if hybrid_ma2_consolidate_cell is not None:
+            ma2_mask_quad = (
+                make_quad_scalar(
+                    hybrid_ma2_consolidate_cell.astype(onp.float64),
+                    thermal.fes[0].num_quads,
+                )
+                > 0.5
+            )
+            T_ref_quad = np.where(ma2_mask_quad, T_quad, T_ref_quad)
+            newly_solidified_quad = newly_solidified_quad | ma2_mask_quad
+            note_mechanical_birth(ma2_mask_quad)
         newly_solidified_cell = onp.any(onp.asarray(newly_solidified_quad)[:, :, 0], axis=1)
         if newly_solidified_cell.any():
             T_ref_cell = onp.mean(onp.asarray(T_ref_quad)[:, :, 0], axis=1)

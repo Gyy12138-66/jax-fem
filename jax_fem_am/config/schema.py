@@ -126,6 +126,21 @@ def build_parser(config=None):
                              "solidus_keep_ref: keeps eps_ref locked at first solidification (nominal height, "
                              "no multi-flash vertical collapse) while T >= Ts sets alpha=0 and clears eqp/eps_p "
                              "(COMSOL Activation with wasactive + Set Variables; F4 R1-A, 2026-11-24).")
+    parser.add_argument("--hybrid-flash-layers", default=cfg(config, "hybrid_flash_layers", None),
+                        help="Unified hybrid M-A2 + M-B mode (Direction B). Specify 1-based layer indices/ranges "
+                             "such as '2-4,8' to run those overhang/downskin layers with local-impedance volumetric "
+                             "flash (M-B, starting as powder at initial temperature and melting above solidus), while "
+                             "all other layers run fast born-hot M-A2 (activated directly as solid at "
+                             "--activation-reset-temperature). Pass 'auto' to detect downskin overhang layers "
+                             "automatically from mesh geometry. Default None preserves legacy single-mode behavior.")
+    parser.add_argument("--hybrid-overhang-threshold", type=float,
+                        default=cfg(config, "hybrid_overhang_threshold", 0.05),
+                        help="Minimum downskin overhang cell fraction in a layer for --hybrid-flash-layers auto "
+                             "(default 0.05 = 5%%).")
+    parser.add_argument("--hybrid-overhang-buffer", type=int,
+                        default=cfg(config, "hybrid_overhang_buffer", 1),
+                        help="Number of layers above each auto-detected downskin layer to keep in M-B flash mode "
+                             "(default 1).")
     parser.add_argument("--annealing-temperature", type=float,
                         default=cfg(config, "annealing_temperature", None),
                         help="COMSOL Annealing (F4 D7): while an active point is at or above this "
