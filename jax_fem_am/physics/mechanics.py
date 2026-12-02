@@ -280,10 +280,12 @@ class ThermoMechanical(Problem):
         (num_cells, num_quads) applies the consistent shift of the kernel; pass
         what _eigen_trace_quads returns for the same internal variables.
         """
-        u_grads = np.sum(
-            np.take(sol, self.fes[0].cells, axis=0)[:, None, :, :, None]
-            * self.fes[0].shape_grads[:, :, :, None, :],
-            axis=2)                                    # (num_cells, num_quads, vec, dim)
+        # Use einsum to avoid materializing 5D (num_cells, num_quads, num_nodes, vec, dim) on GPU.
+        u_grads = np.einsum(
+            "cnv,cqnd->cqvd",
+            np.take(sol, self.fes[0].cells, axis=0),
+            self.fes[0].shape_grads,
+        )  # (num_cells, num_quads, vec, dim)
         if getattr(self, "bbar", False):
             JxW = self.fes[0].JxW                      # (num_cells, num_quads)
             theta = np.trace(u_grads, axis1=-2, axis2=-1)

@@ -534,8 +534,8 @@ class FiniteElement:
         """
         # (num_total_nodes, vec) -> (num_cells, num_nodes, vec)
         cells_sol = sol[self.cells]
-        # (num_cells, 1, num_nodes, vec) * (1, num_quads, num_nodes, 1) -> (num_cells, num_quads, num_nodes, vec) -> (num_cells, num_quads, vec)
-        u = np.sum(cells_sol[:, None, :, :] * self.shape_vals[None, :, :, None], axis=2)
+        # (num_cells, num_nodes, vec) x (num_quads, num_nodes) -> (num_cells, num_quads, vec)
+        u = np.einsum("cnv,qn->cqv", cells_sol, self.shape_vals)
         return u
 
     def convert_from_dof_to_face_quad(self, sol, boundary_inds):
@@ -556,9 +556,8 @@ class FiniteElement:
         cells_old_sol = sol[self.cells]  # (num_cells, num_nodes, vec)
         selected_cell_sols = cells_old_sol[boundary_inds[:, 0]]  # (num_selected_faces, num_nodes, vec))
         selected_face_shape_vals = self.face_shape_vals[boundary_inds[:, 1]]  # (num_selected_faces, num_face_quads, num_nodes)
-        # (num_selected_faces, 1, num_nodes, vec) * (num_selected_faces, num_face_quads, num_nodes, 1) 
-        # -> (num_selected_faces, num_face_quads, vec)
-        u = np.sum(selected_cell_sols[:, None, :, :] * selected_face_shape_vals[:, :, :, None], axis=2)
+        # (num_selected_faces, num_nodes, vec) x (num_selected_faces, num_face_quads, num_nodes) -> (num_selected_faces, num_face_quads, vec)
+        u = np.einsum("fnv,fqn->fqv", selected_cell_sols, selected_face_shape_vals)
         return u
 
     def sol_to_grad(self, sol):
@@ -574,7 +573,6 @@ class FiniteElement:
         u_grads : JaxArray
             Shape is (num_cells, num_quads, vec, dim).
         """
-        # (num_cells, 1, num_nodes, vec, 1) * (num_cells, num_quads, num_nodes, 1, dim) -> (num_cells, num_quads, num_nodes, vec, dim)
-        u_grads = np.take(sol, self.cells, axis=0)[:, None, :, :, None] * self.shape_grads[:, :, :, None, :]
-        u_grads = np.sum(u_grads, axis=2)  # (num_cells, num_quads, vec, dim)
+        # Use einsum to avoid materializing 5D (num_cells, num_quads, num_nodes, vec, dim) on GPU.
+        u_grads = np.einsum("cnv,cqnd->cqvd", np.take(sol, self.cells, axis=0), self.shape_grads)
         return u_grads
