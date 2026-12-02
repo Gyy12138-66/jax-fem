@@ -139,15 +139,16 @@ class FiniteElement:
         points = self.points if points is None else points
         assert self.shape_grads_ref.shape == (self.num_quads, self.num_nodes, self.dim)
         physical_coos = np.take(points, self.cells, axis=0)  # (num_cells, num_nodes, dim)
-        # (num_cells, num_quads, num_nodes, dim, dim) -> (num_cells, num_quads, 1, dim, dim)
-        jacobian_dx_deta = np.sum(physical_coos[:, None, :, :, None] *
-                                   self.shape_grads_ref[None, :, :, None, :], axis=2, keepdims=True)
+        # Use einsum instead of 5D broadcast+sum to avoid materializing (C, Q, N, D, D) on GPU.
+        jacobian_dx_deta = np.einsum(
+            "cna,qnb->cqab", physical_coos, self.shape_grads_ref
+        )[:, :, None, :, :]
         jacobian_det = np.linalg.det(jacobian_dx_deta)[:, :, 0]  # (num_cells, num_quads)
         jacobian_deta_dx = np.linalg.inv(jacobian_dx_deta)
-        # (1, num_quads, num_nodes, 1, dim) @ (num_cells, num_quads, 1, dim, dim)
-        # (num_cells, num_quads, num_nodes, 1, dim) -> (num_cells, num_quads, num_nodes, dim)
-        shape_grads_physical = (self.shape_grads_ref[None, :, :, None, :]
-                                @ jacobian_deta_dx)[:, :, :, 0, :]
+        # (num_quads, num_nodes, dim) x (num_cells, num_quads, dim, dim) -> (num_cells, num_quads, num_nodes, dim)
+        shape_grads_physical = np.einsum(
+            "qna,cqab->cqnb", self.shape_grads_ref, jacobian_deta_dx[:, :, 0, :, :]
+        )
         JxW = jacobian_det * self.quad_weights[None, :]
         return shape_grads_physical, JxW
 
@@ -176,15 +177,16 @@ class FiniteElement:
         selected_f_shape_grads_ref = self.face_shape_grads_ref[boundary_inds[:, 1]]  # (num_selected_faces, num_face_quads, num_nodes, dim)
         selected_f_normals = self.face_normals[boundary_inds[:, 1]]  # (num_selected_faces, dim)
 
-        # (num_selected_faces, 1, num_nodes, dim, 1) * (num_selected_faces, num_face_quads, num_nodes, 1, dim)
-        # (num_selected_faces, num_face_quads, num_nodes, dim, dim) -> (num_selected_faces, num_face_quads, dim, dim)
-        jacobian_dx_deta = np.sum(selected_coos[:, None, :, :, None] * selected_f_shape_grads_ref[:, :, :, None, :], axis=2)
+        # Use einsum to avoid materializing (num_selected_faces, num_face_quads, num_nodes, dim, dim).
+        jacobian_dx_deta = np.einsum(
+            "fna,fqnb->fqab", selected_coos, selected_f_shape_grads_ref
+        )
         jacobian_det = np.linalg.det(jacobian_dx_deta)  # (num_selected_faces, num_face_quads)
         jacobian_deta_dx = np.linalg.inv(jacobian_dx_deta)  # (num_selected_faces, num_face_quads, dim, dim)
 
-        # (1, num_face_quads, num_nodes, 1, dim) @ (num_selected_faces, num_face_quads, 1, dim, dim)
-        # (num_selected_faces, num_face_quads, num_nodes, 1, dim) -> (num_selected_faces, num_face_quads, num_nodes, dim)
-        face_shape_grads_physical = (selected_f_shape_grads_ref[:, :, :, None, :] @ jacobian_deta_dx[:, :, None, :, :])[:, :, :, 0, :]
+        face_shape_grads_physical = np.einsum(
+            "fqna,fqab->fqnb", selected_f_shape_grads_ref, jacobian_deta_dx
+        )
 
         # (num_selected_faces, 1, 1, dim) @ (num_selected_faces, num_face_quads, dim, dim)
         # (num_selected_faces, num_face_quads, 1, dim) -> (num_selected_faces, num_face_quads)
@@ -203,8 +205,7 @@ class FiniteElement:
         """
         points = self.points if points is None else points
         physical_coos = np.take(points, self.cells, axis=0)
-        # (1, num_quads, num_nodes, 1) * (num_cells, 1, num_nodes, dim) -> (num_cells, num_quads, dim)
-        physical_quad_points = np.sum(self.shape_vals[None, :, :, None] * physical_coos[:, None, :, :], axis=2)
+        physical_quad_points = np.einsum("qn,cnd->cqd", self.shape_vals, physical_coos)
         return physical_quad_points
 
     def get_physical_surface_quad_points(self, boundary_inds, points=None):
