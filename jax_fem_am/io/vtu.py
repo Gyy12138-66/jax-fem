@@ -12,6 +12,7 @@ import json
 import os
 
 import jax.numpy as np
+import numpy as onp
 
 from jax_fem.utils import save_sol
 
@@ -61,8 +62,10 @@ _QUAD_ARRAY_RE = re.compile(r"(^|_)quad\d+(_|$)")
 
 
 def make_quad_stress_cell_infos(quad_stress):
-    stress_quad = np.asarray(quad_stress["stress_quad"])
-    vm_quad = np.asarray(quad_stress["vm_quad"])
+    # Stage VTU cell-data reductions on host NumPy to avoid GPU OOM during export
+    # on large meshes where device memory is near capacity.
+    stress_quad = onp.asarray(quad_stress["stress_quad"])
+    vm_quad = onp.asarray(quad_stress["vm_quad"])
     num_quads = stress_quad.shape[1]
     cell_infos = []
     for quad_idx in range(num_quads):
@@ -112,35 +115,39 @@ def save_step(
 ):
     if quad_stress is None:
         quad_stress = empty_quad_stress(fe.num_cells, dT_quad.shape[1])
-    eqp_cell = np.mean(eqp_quad[:, :, 0], axis=1)
-    point_infos = [("T", T_new), ("u", u)]
+    # Compute VTU export arrays on host NumPy so export never triggers GPU allocations.
+    T_host = onp.asarray(T_new)
+    u_host = onp.asarray(u)
+    eqp_cell = onp.mean(onp.asarray(eqp_quad)[:, :, 0], axis=1)
+    dT_cell = onp.mean(onp.asarray(dT_quad)[:, :, 0], axis=1)
+    point_infos = [("T", T_host), ("u", u_host)]
     cell_infos = [
-        ("active", np.asarray(active_cell, dtype=np.float64)),
-        ("printed", np.asarray(printed_cell, dtype=np.float64)),
-        ("cooling_only", np.asarray(cooling_only_cell, dtype=np.float64)),
-        ("layer_id", np.asarray(layer_id_cell, dtype=np.float64)),
-        ("activation_step", np.asarray(activation_step_cell, dtype=np.float64)),
-        ("activation_temperature", np.asarray(activation_temperature_cell, dtype=np.float64)),
-        ("stress_free_temperature", np.asarray(stress_free_temperature_cell, dtype=np.float64)),
-        ("solidification_step", np.asarray(solidification_step_cell, dtype=np.float64)),
-        ("material_state", np.asarray(material_state_cell, dtype=np.float64)),
-        ("dT", np.mean(dT_quad[:, :, 0], axis=1)),
+        ("active", onp.asarray(active_cell, dtype=onp.float64)),
+        ("printed", onp.asarray(printed_cell, dtype=onp.float64)),
+        ("cooling_only", onp.asarray(cooling_only_cell, dtype=onp.float64)),
+        ("layer_id", onp.asarray(layer_id_cell, dtype=onp.float64)),
+        ("activation_step", onp.asarray(activation_step_cell, dtype=onp.float64)),
+        ("activation_temperature", onp.asarray(activation_temperature_cell, dtype=onp.float64)),
+        ("stress_free_temperature", onp.asarray(stress_free_temperature_cell, dtype=onp.float64)),
+        ("solidification_step", onp.asarray(solidification_step_cell, dtype=onp.float64)),
+        ("material_state", onp.asarray(material_state_cell, dtype=onp.float64)),
+        ("dT", dT_cell),
         ("eq_plastic_strain", eqp_cell),
-        ("max_temperature_history", np.asarray(max_temperature_cell, dtype=np.float64)),
-        ("mechanics_valid", np.full(fe.num_cells, float(mechanics_valid), dtype=np.float64)),
-        ("mechanics_source_step", np.full(fe.num_cells, float(mechanics_source_step), dtype=np.float64)),
-        ("mode_id", np.full(fe.num_cells, float(mode_id), dtype=np.float64)),
+        ("max_temperature_history", onp.asarray(max_temperature_cell, dtype=onp.float64)),
+        ("mechanics_valid", onp.full(fe.num_cells, float(mechanics_valid), dtype=onp.float64)),
+        ("mechanics_source_step", onp.full(fe.num_cells, float(mechanics_source_step), dtype=onp.float64)),
+        ("mode_id", onp.full(fe.num_cells, float(mode_id), dtype=onp.float64)),
     ]
     if bead_cell is not None:
         # 1 for cells belonging to a --bead-elsets weld bead, 0 for base material.
         # Together with activation_step / printed this identifies the deposited
         # metal and when each segment was born.
-        cell_infos.append(("bead", np.asarray(bead_cell, dtype=np.float64)))
+        cell_infos.append(("bead", onp.asarray(bead_cell, dtype=onp.float64)))
     if release_removed_cell is not None:
         cell_infos.append(
             (
                 "release_removed",
-                np.asarray(release_removed_cell, dtype=np.float64),
+                onp.asarray(release_removed_cell, dtype=onp.float64),
             )
         )
     if release_point_fields is not None:
@@ -153,8 +160,8 @@ def save_step(
                 or name.startswith("release_u_deform")
             ):
                 raise ValueError(f"invalid release point field name: {name}")
-            values = np.asarray(values, dtype=np.float64)
-            if values.shape != (len(T_new),):
+            values = onp.asarray(values, dtype=onp.float64)
+            if values.shape != (len(T_host),):
                 raise ValueError(
                     f"release point field {name} must have one value per node"
                 )
@@ -167,7 +174,7 @@ def save_step(
     cell_infos.extend(quad_infos)
     save_sol(
         fe,
-        T_new,
+        T_host,
         vtk_path,
         point_infos=point_infos,
         cell_infos=cell_infos,

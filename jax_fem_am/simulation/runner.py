@@ -397,20 +397,23 @@ def install_output_state_wrapper(base_module):
     current = base_module.make_quad_stress_cell_infos
     if getattr(current, "_v06_output_state_wrapper", False):
         return False
-    np = base_module.np
+    import numpy as onp
 
     def append_tensor(cell_infos, name, tensor, expected_shape):
         if tensor is None:
             return
-        tensor = np.asarray(tensor)
+        # Stage tensor expansion/slicing on host NumPy to avoid GPU VRAM spikes during VTU export.
+        tensor = onp.asarray(tensor)
         build = REGISTRY.build_problem
         if (
             tensor.shape != expected_shape
             and getattr(build, "_jfa_cells", None) is not None
             and tensor.shape[0] == len(build._jfa_cells)
         ):
-            # mechanics on a cell subset: tensor state is subset sized
-            tensor = build._full(tensor)
+            # mechanics on a cell subset: expand on host instead of allocating full tensor on GPU
+            full = onp.zeros(expected_shape, dtype=tensor.dtype)
+            full[onp.asarray(build._jfa_cells)] = tensor
+            tensor = full
         if tensor.shape != expected_shape:
             raise ValueError(
                 f"{name} tensor shape {tensor.shape} does not match "
@@ -431,7 +434,7 @@ def install_output_state_wrapper(base_module):
 
     def make_quad_state_cell_infos(quad_stress):
         cell_infos = list(current(quad_stress))
-        stress_shape = np.asarray(quad_stress["stress_quad"]).shape
+        stress_shape = onp.asarray(quad_stress["stress_quad"]).shape
         elastic = quad_stress.get("elastic_strain_quad")
         append_tensor(
             cell_infos,
